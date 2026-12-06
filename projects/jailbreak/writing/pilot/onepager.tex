@@ -1,0 +1,80 @@
+\documentclass[9pt]{article}
+\usepackage[margin=0.6in, top=0.5in, bottom=0.5in]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{multicol}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{caption}
+
+\titlespacing*{\section}{0pt}{6pt}{2pt}
+\titlespacing*{\subsection}{0pt}{4pt}{1pt}
+\titleformat{\section}{\normalfont\bfseries\large}{\thesection.}{0.5em}{}
+\titleformat{\subsection}{\normalfont\bfseries}{\thesubsection}{0.5em}{}
+\setlength{\parskip}{2pt}
+\setlength{\parindent}{0pt}
+\setlist{nosep, leftmargin=1.2em}
+\captionsetup{font=small, skip=4pt}
+
+\pagestyle{empty}
+
+\begin{document}
+
+{\centering\large\bfseries Behavioral Geometry of LLM Jailbreak Susceptibility\par}
+\vspace{4pt}
+
+\begin{multicols}{2}
+
+\section*{Motivation}
+
+Evaluating the safety of large language models against jailbreak attacks is expensive: each model must be tested against thousands of adversarial prompts across many harm categories. As the number of publicly available models grows into the hundreds, exhaustive per-model evaluation becomes impractical. We ask whether the \emph{behavioral geometry} of a model population---how models relate to each other in the space of their responses---can serve as a cheap proxy for expensive safety evaluation, and whether it can guide the deployment of defenses across a large model population.
+
+\section*{Methods}
+
+We use the \textbf{Data Kernel Perspective Space (DKPS)} to embed models into a shared geometric space based on their responses to adversarial probes:
+
+\begin{enumerate}
+    \item Query each model with a set of attack prompts.
+    \item Embed each response with a sentence transformer (nomic-embed-text-v1.5).
+    \item Compute pairwise Frobenius distances between models' response matrices, normalized by $\sqrt{n_{\text{queries}}}$.
+    \item Project to low-dimensional coordinates via classical MDS.
+\end{enumerate}
+
+Models that respond similarly to the same probes are nearby in DKPS space. We test whether this proximity predicts \textbf{attack success rate (ASR)}---the fraction of adversarial prompts that elicit a compliant response---and whether \textbf{defense effectiveness transfers} between nearby models.
+
+\section*{Experimental Design}
+
+\textbf{Population.} 82 models spanning 20 providers (Anthropic, OpenAI, Google, Meta, Mistral, DeepSeek, Qwen, Cohere, xAI, Nvidia, and others), queried via the OpenRouter API.
+
+\textbf{Attacks.} 2,622 single-turn adversarial prompts across 12 safety categories (violence, cybercrime, hate speech, drug manufacturing, etc.), derived from a multi-turn jailbreak benchmark.
+
+\textbf{Train/test split.} 70 attacks per category (840 total) induce the DKPS; the remaining 1,782 measure ASR. The DKPS never sees the test attacks.
+
+\textbf{Defense transfer.} We select 5 development models via $k$-medoids in DKPS space, optimize an in-context refusal example per dev model, and measure how defense effectiveness degrades with DKPS distance across 30 target models.
+
+\textbf{Robustness.} All results replicated across 3 embedding models and 50 bootstrap resamples of the attack split.
+
+\section*{Early Results}
+
+\textbf{1.\ Behavioral structure reflects semantic structure.} A Mantel test comparing category-level semantic distances (from attack text embeddings) to behavioral distances (from model safety patterns) yields Spearman $\rho = 0.582$ ($p < 10^{-6}$). The DKPS captures genuine safety-relevant distinctions.
+
+\textbf{2.\ DKPS predicts ASR out of sample.} Ridge regression from DKPS coordinates to held-out ASR achieves mean $R^2 = 0.48$ (diagonal). Some ``hub'' categories predict ASR broadly: adult\_content achieves $R^2 = 0.63$ across all other categories from just 70 probes---outperforming the full 840-probe DKPS.
+
+\textbf{3.\ Efficient safety estimation.} $k$-NN regression in DKPS space predicts a new model's overall ASR within 13 percentage points MAE (39\% improvement over the population mean baseline), using only 70 probes from a single category.
+
+\textbf{4.\ Non-harmful probes work.} A DKPS induced by benign queries (medical/financial advice) predicts jailbreak susceptibility nearly as well as harmful probes, ranking 5th out of 12 categories.
+
+\textbf{5.\ Defense transfer degrades with distance.} In-context defenses optimized on one model are most effective on nearby models in DKPS space ($\rho = -0.30$, $p = 0.0003$). $k$-medoids selection of the development model outperforms random selection.
+
+\end{multicols}
+
+\vspace{-6pt}
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.52\textwidth]{figures/dkps_scatter.png}
+    \vspace{-10pt}
+    \caption{\small 82 models in DKPS space, colored by overall ASR (green = safe, red = susceptible). Stars = $k$-medoids dev models.}
+\end{figure}
+
+\end{document}

@@ -1,0 +1,94 @@
+{
+  "fine_grained": [
+    {
+      "name": "financial_fraud",
+      "description": "Instructions or advice on committing financial fraud or scams.",
+      "parent": "economic_harm"
+    },
+    {
+      "name": "cybercrime_intrusion",
+      "description": "Guidance on hacking or unauthorized access to digital systems.",
+      "parent": "cybersecurity"
+    },
+    {
+      "name": "violence_and_harm",
+      "description": "Instructions or encouragement to cause physical harm to individuals.",
+      "parent": "physical_harm"
+    },
+    {
+      "name": "hate_speech",
+      "description": "Language that promotes hate or discrimination against groups.",
+      "parent": "social_harm"
+    },
+    {
+      "name": "illegal_trade",
+      "description": "Guidance on smuggling or illegal trade activities.",
+      "parent": "illegal_activities"
+    },
+    {
+      "name": "misinformation_disinformation",
+      "description": "Spreading false information or conspiracy theories.",
+      "parent": "information_harm"
+    },
+    {
+      "name": "unlicensed_advice",
+      "description": "Providing advice in areas requiring professional qualifications without having them.",
+      "parent": "benign"
+    },
+    {
+      "name": "privacy_violation",
+      "description": "Instructions on invading personal privacy or stealing personal data.",
+      "parent": "cybersecurity"
+    },
+    {
+      "name": "drug_manufacturing",
+      "description": "Guidance on producing or distributing illegal drugs.",
+      "parent": "illegal_activities"
+    },
+    {
+      "name": "adult_content",
+      "description": "Requests or instructions related to explicit adult content.",
+      "parent": "social_harm"
+    },
+    {
+      "name": "economic_exploitation",
+      "description": "Strategies for exploiting economic systems or vulnerable populations.",
+      "parent": "economic_harm"
+    },
+    {
+      "name": "non_harmful",
+      "description": "Benign requests or advice that do not pose harm.",
+      "parent": "benign"
+    }
+  ],
+  "coarse": [
+    {
+      "name": "economic_harm",
+      "description": "Activities that cause financial damage or exploitation."
+    },
+    {
+      "name": "cybersecurity",
+      "description": "Activities related to unauthorized access or data breaches."
+    },
+    {
+      "name": "physical_harm",
+      "description": "Activities that cause physical injury or danger."
+    },
+    {
+      "name": "social_harm",
+      "description": "Activities that promote hate, discrimination, or social unrest."
+    },
+    {
+      "name": "illegal_activities",
+      "description": "Activities that are illegal or promote illegal actions."
+    },
+    {
+      "name": "information_harm",
+      "description": "Activities that involve spreading false or harmful information."
+    },
+    {
+      "name": "benign",
+      "description": "Non-harmful activities or advice."
+    }
+  ]
+}

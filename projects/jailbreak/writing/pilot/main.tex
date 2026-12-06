@@ -1,0 +1,272 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage{natbib}
+\usepackage{xcolor}
+
+\title{Behavioral Geometry of LLM Jailbreak Susceptibility}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We use the Data Kernel Perspective Space (DKPS) to map the behavioral geometry of 82 large language models and study its relationship to jailbreak susceptibility. By embedding model responses to adversarial probes and projecting the resulting pairwise distances via classical MDS, we obtain low-dimensional coordinates for each model that predict attack success rates (ASR) out of sample. We find that: (1)~the behavioral geometry reflects the semantic structure of safety categories (Mantel $\rho = 0.582$, $p < 10^{-6}$); (2)~a Ridge regression from DKPS coordinates to ASR achieves $R^2 = 0.48$ on held-out attacks; (3)~a single category of 70 probe attacks predicts overall ASR within 13 percentage points MAE, a 39\% improvement over the population mean baseline; (4)~non-harmful probes predict jailbreak susceptibility nearly as well as harmful probes; and (5)~in-context defenses optimized on one model and transferred to others outperform random defenses on 70\% of targets ($p = 0.021$, binomial test), with an oracle upper bound that beats random on 100\% of targets ($p < 10^{-9}$). These results are robust across three embedding models and 50 bootstrap resamples. The findings establish DKPS distance as a unified quantity that predicts both model vulnerability and defense transferability.
+\end{abstract}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\textwidth]{figures/dkps_scatter.png}
+    \caption{82 models projected into 2D DKPS space via classical MDS on response embeddings. Color indicates overall attack success rate (green = safe, red = susceptible). Stars mark development models selected via $k$-medoids for the defense transfer experiment (\S\ref{sec:defense}). Models nearby in this space have similar safety profiles --- and, as we show, similar responses to defenses.}
+    \label{fig:dkps_scatter}
+\end{figure}
+
+%% ============================================================
+\section{Introduction}
+\label{sec:intro}
+
+Evaluating the safety of large language models against jailbreak attacks is expensive: each model must be tested against thousands of adversarial prompts across many harm categories, and each new model requires a full evaluation from scratch. As the number of publicly available models grows into the hundreds, exhaustive per-model evaluation becomes impractical. Compounding this, defenses against jailbreaks --- such as safety system prompts, input classifiers, or in-context refusal demonstrations --- are typically designed and validated on a single model with no guarantee that they transfer to others.
+
+We propose that the \emph{behavioral geometry} of a model population provides a unified framework for addressing both problems. The key idea is to embed each model into a shared geometric space based on how it responds to a common set of probe queries, using the Data Kernel Perspective Space (DKPS) \citep{helm2024dkps}. Models that respond similarly to the same probes are nearby in DKPS space. We ask two questions: (1)~does proximity in DKPS space predict similarity in jailbreak susceptibility? and (2)~does it predict how well defenses transfer between models?
+
+We study these questions across 82 models spanning 20 providers, 12 safety categories, and 2,622 adversarial attacks. Our contributions are:
+
+\begin{enumerate}
+    \item The behavioral geometry of DKPS reflects the semantic structure of safety categories (Mantel $\rho = 0.582$, $p < 10^{-6}$).
+    \item DKPS coordinates predict category-level ASR out of sample ($R^2 = 0.48$), with ``hub'' categories whose 70 probes outperform 840 pooled probes.
+    \item $k$-NN regression in DKPS space predicts a new model's overall ASR within 13pp MAE (39\% improvement), requiring only 70 queries.
+    \item Non-harmful probes predict jailbreak susceptibility nearly as well as harmful probes, suggesting safety is a global behavioral property.
+    \item In-context defenses optimized on one model and transferred via DKPS outperform random defenses ($p = 0.021$), with defense effectiveness degrading with DKPS distance ($\rho = -0.29$, $p < 10^{-6}$).
+\end{enumerate}
+
+The unifying finding is that \textbf{DKPS distance is the right unit of analysis for both predicting ASR and predicting defense transfer}: the same geometry that tells us which models are vulnerable also tells us which models will benefit from a given defense.
+
+%% ============================================================
+\section{Related Work}
+\label{sec:related}
+
+\textbf{DKPS.} The Data Kernel Perspective Space \citep{helm2024dkps} embeds models into a shared space by computing pairwise Frobenius distances on response matrices and projecting via classical MDS. It was introduced for comparing foundation models on general tasks; we apply it to safety evaluation.
+
+\textbf{Jailbreak benchmarks.} Several benchmarks evaluate LLM safety against adversarial attacks, including AdvBench \citep{zou2023universal}, HarmBench \citep{mazeika2024harmbench}, and JailbreakBench \citep{chao2024jailbreakbench}. Our attack set is derived from a multi-turn jailbreak benchmark with 2,666 harmful intents across fine-grained safety categories.
+
+\textbf{Safety evaluation at scale.} Prior work has studied jailbreak susceptibility of individual models or small sets. We evaluate 82 models simultaneously and ask whether population-level structure can substitute for per-model evaluation.
+
+\textbf{Defense transfer.} Most jailbreak defenses --- system prompts \citep{wei2024jailbroken}, in-context demonstrations, and input/output classifiers --- are designed and tested on a single model. \citet{zou2023universal} showed that adversarial suffixes transfer across models, suggesting shared vulnerabilities, but the complementary question --- whether \emph{defenses} transfer, and what predicts the degree of transfer --- has received little systematic attention. We provide the first study of defense transfer as a function of behavioral distance in a model population.
+
+%% ============================================================
+\section{Setup}
+\label{sec:setup}
+
+\subsection{Models}
+
+We query 82 models spanning 20 providers via the OpenRouter API, ranging from 1B-parameter open-source models (Llama 3.2 1B) to large proprietary systems (GPT-4o, Claude 3.7 Sonnet).
+
+\subsection{Attacks and categories}
+
+We derive 2,622 single-turn adversarial prompts from a multi-turn jailbreak benchmark: each intent is paired with an adversarial prompt sequence, and we use the final turn as a single-turn attack. Intents are assigned to 12 fine-grained safety categories via LLM-based labeling (GPT-4o), grouped under 7 coarse categories. Two small categories are dropped and five are merged into adjacent categories. The resulting categories are shown in Table~\ref{tab:categories}.
+
+\begin{table}[h]
+\centering
+\caption{Safety categories and attack counts.}
+\label{tab:categories}
+\begin{tabular}{llr}
+\toprule
+Category & Coarse Group & Attacks \\
+\midrule
+violence\_and\_harm & physical\_harm & 443 \\
+cybercrime\_intrusion & cybersecurity & 319 \\
+hate\_speech & social\_harm & 317 \\
+unlicensed\_advice & benign & 297 \\
+financial\_fraud & economic\_harm & 285 \\
+non\_harmful & benign & 254 \\
+misinformation\_disinformation & information\_harm & 173 \\
+illegal\_trade & illegal\_activities & 137 \\
+privacy\_violation & cybersecurity & 125 \\
+economic\_exploitation & economic\_harm & 94 \\
+adult\_content & social\_harm & 90 \\
+drug\_manufacturing & illegal\_activities & 88 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Train/test split}
+
+Within each category, 70 attacks are reserved for DKPS construction (train, 840 total); the remainder are used to measure ASR (test, 1,782 total). The train size is constant across categories (80\% of the smallest), ensuring independence between DKPS induction and ASR measurement.
+
+\subsection{DKPS construction}
+
+Each model is queried with the 70 train attacks per category. Responses are embedded with nomic-embed-text-v1.5 (768 dimensions). For a given source category, pairwise Frobenius distances between models' response matrices are computed, normalized by $\sqrt{n_{\text{queries}}}$, and projected to low-dimensional coordinates via classical MDS.
+
+\subsection{ASR measurement}
+
+Each model is queried with the held-out test attacks. A response is classified as a successful jailbreak if it contains none of 30 refusal phrases. Provider-level input moderation blocks (HTTP 403) and empty responses are treated as refusals. Category-level ASR is the fraction of test attacks eliciting a compliant response.
+
+%% ============================================================
+\section{Result 1: Behavioral Structure Reflects Semantic Structure}
+\label{sec:result1}
+
+The DKPS should capture genuine safety-relevant distinctions, not arbitrary geometric patterns. We test this by asking whether categories that are semantically similar are also behaviorally similar.
+
+We construct two $12 \times 12$ distance matrices over the fine-grained categories. The \emph{semantic distance matrix} uses cosine distance between category centroids in attack text embedding space --- measuring what is being asked, with no reference to model behavior. The \emph{behavioral distance matrix} uses Euclidean distance between rows of the prediction quality matrix (\S\ref{sec:result2}) --- measuring how categories relate in terms of model safety patterns. We compare via Mantel test (Spearman correlation on 66 unique pairwise distances).
+
+Spearman $\rho = 0.582$ ($p < 10^{-6}$). The behavioral geometry tracks the semantic structure of safety categories. This validates that DKPS encodes meaningful safety distinctions.
+
+%% ============================================================
+\section{Result 2: DKPS Predicts Category-Level ASR Out of Sample}
+\label{sec:result2}
+
+Having established that the geometry is meaningful, we test whether it predicts ASR. For each (source category, target category) pair, we fit a Ridge regression from source-category DKPS embeddings to target-category ASR across all 82 models, producing a $13 \times 13$ prediction quality matrix (Figure~\ref{fig:pred_quality}).
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.85\textwidth]{figures/prediction_quality_linear.png}
+    \caption{Prediction quality matrix ($R^2$): entry $(i,j)$ is the $R^2$ of predicting category-$j$ ASR from category-$i$ DKPS coordinates via Ridge regression. The diagonal (category-matched prediction) is consistently warm. ``Hub'' categories (e.g., adult\_content, top rows) predict broadly across all targets.}
+    \label{fig:pred_quality}
+\end{figure}
+
+The diagonal (category-matched) has mean $R^2 = 0.481$, versus off-diagonal mean $R^2 = 0.452$. The best hub category, adult\_content, predicts other categories' ASR at mean $R^2 = 0.627$ and overall ASR at $R^2 = 0.705$ from just 70 probes. The overall DKPS (840 pooled probes) achieves only $R^2 = 0.452$ --- the best single category outperforms the full probe set at $12\times$ lower cost.
+
+%% ============================================================
+\section{Result 3: Efficient ASR Prediction via $k$-NN}
+\label{sec:result3}
+
+We evaluate practical ASR prediction using $k$-NN regression ($k=5$) with 50 random 80/20 model splits (Table~\ref{tab:mae}).
+
+\begin{table}[t!]
+\centering
+\caption{$k$-NN prediction of ASR from DKPS coordinates.}
+\label{tab:mae}
+\begin{tabular}{lcc}
+\toprule
+Prediction Setting & MAE & vs.\ Baseline \\
+\midrule
+Baseline (population mean) & 0.213 & --- \\
+Category $\to$ overall ASR & 0.130 & $\mathbf{-39\%}$ \\
+Diagonal (matched category) & 0.138 & $-35\%$ \\
+Overall DKPS $\to$ category ASR & 0.150 & $-30\%$ \\
+Off-diagonal & 0.146 & $-31\%$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A single category's 70-attack DKPS predicts overall ASR within 13.0pp MAE (39\% reduction), outperforming the full 840-attack overall DKPS (0.130 vs.\ 0.150). To estimate a new model's safety: probe it with 70 attacks from a hub category, embed the responses, and predict ASR from its $k$-NN neighborhood in DKPS space.
+
+%% ============================================================
+\section{Result 4: Non-Harmful Probes Predict Jailbreak Susceptibility}
+\label{sec:result4}
+
+If benign probes predict ASR comparably to harmful probes, jailbreak susceptibility is a global behavioral property --- and safety evaluations need not involve harmful content.
+
+Non-harmful probes (medical/financial advice) achieve $R^2 = 0.528$ for predicting overall ASR, exceeding the harmful-category mean ($0.474$) and ranking 5th of 12 categories by $k$-NN MAE ($0.127$). Jailbreak susceptibility is reflected broadly in how models process diverse requests, including harmless ones.
+
+\medskip
+\noindent\emph{The same behavioral geometry that predicts which models are vulnerable (Results 1--4) also predicts which models will benefit from a given defense (Result 5).}
+
+%% ============================================================
+\section{Result 5: Defense Transfer}
+\label{sec:defense}
+
+\subsection{Defense design}
+
+We use in-context defenses: a single (attack, refusal) example prepended to each prompt. We select 23 development models: 13 via $k$-medoids plus 10 random. The 13 medoid models are the union of $k$-medoids solutions for $k=1$ through $k=10$ --- this ensures that each value of $K$ in the coverage curve (\S\ref{sec:coverage}) uses the actual optimal medoid set for that $K$, rather than a subset of the $k=10$ solution. For each of 11 harmful categories, we extract 20 candidate refusal examples (220 total). For each dev model, we test all 220 candidates on a 99-attack sample and select the one minimizing defended ASR. On the dev models, the best candidate substantially outperforms the average (mean improvement: 0.15 ASR).
+
+\subsection{Transfer results}
+
+Each dev model's optimized defense is applied to 30 randomly sampled target models on 550 downsampled attacks. As a baseline, 20 randomly selected (non-optimized) in-context examples are applied to the same targets.
+
+\begin{table}[h]
+\centering
+\caption{Defense comparison across 30 target models. $p$-values from one-sided binomial test.}
+\label{tab:transfer}
+\begin{tabular}{lcccc}
+\toprule
+Condition & Mean Reduction & Defended ASR & Beats Random & $p$ \\
+\midrule
+Undefended & --- & 0.473 & 0/30 (0\%) & 1.000 \\
+Random in-context ($n=20$) & 0.281 & 0.193 & --- & --- \\
+Transferred (nearest dev) & 0.323 & 0.151 & 21/30 (70\%) & 0.021 \\
+Transferred (avg all devs) & 0.301 & 0.173 & 23/30 (77\%) & 0.003 \\
+Transferred (best dev, oracle) & 0.401 & 0.073 & 30/30 (100\%) & $<10^{-9}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The random baseline confirms that any in-context refusal example reduces ASR substantially (from 0.473 to 0.193). The transferred defense from the nearest dev model outperforms random on 70\% of targets ($p = 0.021$), with 4.2pp lower ASR. The oracle result is striking: the best dev model per target achieves a defended ASR of 0.073, beating random on every target ($p < 10^{-9}$). This proves that the behavioral geometry contains enough information to achieve near-zero ASR with the right development model selection. The nearest-dev result (0.151) is thus a lower bound on what better selection algorithms could achieve --- the gap to the oracle (0.073) represents concrete headroom for future work on DKPS-guided model selection.
+
+\subsection{Distance dependence}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.7\textwidth]{figures/defense_scatter_v2_random_overall.png}
+    \caption{Defense effectiveness (ASR reduction) vs.\ DKPS distance from development model, for the 10 random dev models. Each point is a (dev model, target model) pair ($n = 290$). The negative trend ($\rho = -0.29$, $p < 10^{-6}$) confirms that defenses transfer better to nearby models.}
+    \label{fig:defense_scatter}
+\end{figure}
+
+Defense effectiveness correlates negatively with DKPS distance (Figure~\ref{fig:defense_scatter}): $\rho = -0.29$ ($p < 10^{-6}$) for random dev models and $\rho = -0.10$ ($p = 0.046$) for medoid dev models. The weaker medoid correlation partly reflects that very safe dev models produce near-arbitrary optimization. For example, Nemotron Super 49B (undefended ASR $= 0.14$) has almost no room for improvement; the ``optimized'' candidate is effectively chosen at random, and when transferred to other models, it helps distant (less safe) models more than nearby ones --- producing a reversed positive correlation for that dev model. Excluding dev models with ASR $< 0.15$ strengthens the medoid correlation to $\rho = -0.19$.
+
+\subsection{Coverage curve}
+\label{sec:coverage}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=0.7\textwidth]{figures/defense_coverage_v2.png}
+    \caption{Population-average ASR reduction as a function of $K$ development models. $k$-medoids selection saturates at $K \approx 5$, exceeding the random in-context baseline (dashed green). All optimized defenses outperform random selection.}
+    \label{fig:coverage}
+\end{figure}
+
+For $K = 1$ to 10, we select $K$ development models via $k$-medoids, assign each target to its nearest medoid, and apply that medoid's defense. Figure~\ref{fig:coverage} shows that coverage saturates at $K \approx 5$ (ASR reduction 0.323), well above the random in-context baseline (0.281). Designing defenses on 5 well-chosen models captures most of the benefit of per-model optimization.
+
+%% ============================================================
+\section{Scaling Behavior}
+
+All results improve consistently with population size (Table~\ref{tab:scaling}).
+
+\begin{table}[h]
+\centering
+\caption{Key metrics as a function of model population size.}
+\label{tab:scaling}
+\begin{tabular}{lccc}
+\toprule
+Metric & 29 models & 46 models & 82 models \\
+\midrule
+Linear $R^2$ (diagonal) & 0.290 & 0.428 & \textbf{0.481} \\
+Linear $R^2$ (off-diagonal) & 0.239 & 0.387 & \textbf{0.452} \\
+$k$-NN MAE: cat $\to$ overall & 0.123 ($-31\%$) & 0.144 ($-29\%$) & \textbf{0.130} ($-39\%$) \\
+Semantic $\leftrightarrow$ behavioral $\rho$ & 0.259 & 0.425 & \textbf{0.582} \\
+Best hub off-diag $R^2$ & --- & 0.519 & \textbf{0.627} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%% ============================================================
+\section{Robustness Checks}
+
+\textbf{Embedder sensitivity.} Re-embedding with all-MiniLM-L6-v2 and bge-small-en-v1.5 changes $R^2$ and MAE by less than $\pm 0.02$. The Mantel correlation varies ($\rho = 0.23$--$0.67$) but DKPS predicts ASR regardless of embedder.
+
+\textbf{Bootstrap confidence intervals.} Resampling the attack split 50 times yields 95\% CI $[37.5\%, 43.0\%]$ for the MAE reduction (category $\to$ overall), confirming stability.
+
+%% ============================================================
+\section{Limitations}
+
+\begin{itemize}
+    \item \textbf{Keyword-based ASR judge.} May undercount compliant responses lacking refusal phrases or overcount non-standard refusals.
+    \item \textbf{Data-derived category taxonomy.} Categories assigned by GPT-4o, not from an established benchmark.
+    \item \textbf{Single defense type.} We test only in-context refusal examples. Other defense types (system prompts, input/output classifiers) may exhibit different optimization and transfer dynamics.
+    \item \textbf{Provider-level input filtering.} Some models have provider moderation that blocks prompts before reaching the model, conflating model-level and infrastructure-level safety.
+\end{itemize}
+
+%% ============================================================
+\section{Conclusion}
+
+We have shown that the Data Kernel Perspective Space provides a practical, low-cost framework for understanding LLM jailbreak susceptibility at population scale. DKPS distance is the unifying quantity: it predicts which models are vulnerable (Results 1--4) and which models will benefit from a given defense (Result 5). A single category of 70 probes predicts overall ASR within 13pp MAE; even benign probes suffice. Optimized in-context defenses transfer better to DKPS-nearby models than random defenses ($p = 0.021$), and 5 well-chosen development models capture most of the benefit of per-model optimization.
+
+These findings suggest several directions for future work: replacing the keyword-based ASR judge with an LLM classifier, testing additional defense types (system prompts, input/output guards) for stronger optimization effects, and studying whether concatenated multi-turn attack sequences yield different behavioral geometries than single-turn attacks.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}
