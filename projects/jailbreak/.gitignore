@@ -18,3 +18,4 @@ artifacts/exploratory/
 !data/dkps/*.npy
 !data/scores_matrix.npy
 !data/system_prompt_study/dkps/*.npy
+data/attack_text_embeddings_nomic.json

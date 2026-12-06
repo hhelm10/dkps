@@ -27,7 +27,7 @@ compute stages rewrite the cache first.
 
 | Artifact | Script | Compute stages |
 |---|---|---|
-| Fig 1: behavioral geometry | `jailbreak_figure1_geometry.py` | `compute` (MAE cache); render re-embeds attack texts (sentence-transformers) |
+| Fig 1: behavioral geometry | `jailbreak_figure1_geometry.py` | `compute` (MAE cache); semantic distances cached in `data/semantic_distance.json` |
 | Fig 2: ASR prediction + detection | `jailbreak_figure2_prediction.py` | `compute` (~10 min/judge) |
 | Fig 3: defense transfer | `jailbreak_figure3_transfer.py` | `cv`, `compute` (~2 min) |
 | Fig 4: system-prompt study | `jailbreak_figure4_system_prompt.py` | `compute` (~12 min, `--pr-all`) |
@@ -75,8 +75,12 @@ original `jailbreak-dkps` checkout).
 
 ## Known gaps
 
-- Fig 1's Mantel panel re-embeds attack texts at render time (never cached); the Mantel
-  p-value is not reported in the camera-ready.
+- Fig 1's semantic distances (Mantel panel) are cached in `data/semantic_distance.json`; the
+  per-attack nomic embeddings behind them are cached locally (`data/attack_text_embeddings_nomic.npy`,
+  gitignored) and are only recomputed if the attack texts change. Re-embedding needs
+  `einops`, `transformers==4.44.2`, `sentence-transformers==3.0.1` (nomic's remote code breaks on
+  newer transformers); it runs on CPU in a few minutes. Mantel rho = 0.649 reproduces exactly;
+  the correct (label-permutation) p is 3.9e-4, replacing the parametric "p < 1e-6".
 - The system-prompt transfer result is evaluated on the same 99 attacks used for defense
   optimization (disclosed in the paper).
 - `scripts/legacy/` keeps the submission-era figure scripts for history; they read caches

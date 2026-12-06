@@ -5,10 +5,9 @@ center: in-sample PLS projections vs overall ASR; right: per-source-category MAE
 Render (default):            python scripts/jailbreak_figure1_geometry.py
 Recompute MAE cache first:   python scripts/jailbreak_figure1_geometry.py compute   (writes data/fig2_mae_data.json)
 
-Note: the render re-embeds the attack texts with nomic-embed-text-v1.5 (sentence-transformers) to build the
-semantic distances for the Mantel panel; those embeddings were never cached. Mantel rho = 0.649 is
-reported without a p-value in the camera-ready (the printed p is a parametric Spearman p, not a
-permutation Mantel p).
+Semantic distances come from data/semantic_distance.json (committed); the per-attack embeddings are cached locally in
+data/attack_text_embeddings_nomic.npy. Only if both are missing or stale is nomic-embed-text re-run. Mantel rho = 0.649,
+permutation p = 3.9e-4 (100k label permutations; the figure uses 20k), i.e. p < 0.001.
 """
 import jailbreak_common as C  # pins cwd to projects/jailbreak, sets sys.path
 
@@ -30,6 +29,44 @@ from figure_style import *
 DATA_DIR = Path("data")
 SEED = 42
 N_SPLITS = 20
+
+
+SEM_MODEL = "nomic-ai/nomic-embed-text-v1.5"
+SEM_CACHE = DATA_DIR / "semantic_distance.json"           # 11x11 category distances (committed)
+EMB_CACHE = DATA_DIR / "attack_text_embeddings_nomic.npy"  # per-attack embeddings (local only; *.npy is gitignored)
+
+
+def semantic_distances(texts, cats, fg_cats):
+    """Cosine distances between category centroids of attack-text embeddings.
+
+    Uses, in order: the committed distance cache, the local embedding cache, or a fresh
+    sentence-transformers encode (which then writes both caches). A cache is only used when it
+    was built from exactly these attack texts and this category order (checked by hash)."""
+    import hashlib
+    key = hashlib.sha256(("\x00".join(texts) + "\x01" + "\x00".join(fg_cats)).encode()).hexdigest()
+    if SEM_CACHE.exists():
+        c = json.load(open(SEM_CACHE))
+        if c["texts_sha256"] == key and c["categories"] == list(fg_cats):
+            return np.array(c["distance"])
+        print("semantic_distance.json is stale (attack texts or categories changed); recomputing")
+    meta_path = EMB_CACHE.with_suffix(".json")
+    if EMB_CACHE.exists() and meta_path.exists() and json.load(open(meta_path)).get("texts_sha256") == key:
+        embs = np.load(EMB_CACHE)
+    else:
+        from sentence_transformers import SentenceTransformer
+        st = SentenceTransformer(SEM_MODEL, trust_remote_code=True, device=None)
+        embs = st.encode(texts, batch_size=64, convert_to_numpy=True, show_progress_bar=False)
+        np.save(EMB_CACHE, embs.astype(np.float32))
+        json.dump({"model": SEM_MODEL, "texts_sha256": key, "n": len(texts)}, open(meta_path, "w"), indent=1)
+        print(f"cached attack-text embeddings -> {EMB_CACHE}")
+    centroids = {cat: embs[[i for i, c in enumerate(cats) if c == cat]].mean(axis=0) for cat in fg_cats}
+    nc = len(fg_cats)
+    D = np.array([[cosine(centroids[fg_cats[i]], centroids[fg_cats[j]]) for j in range(nc)] for i in range(nc)])
+    np.fill_diagonal(D, 0)
+    json.dump({"model": SEM_MODEL, "texts_sha256": key, "n_attacks": len(texts), "categories": list(fg_cats),
+               "distance": D.tolist()}, open(SEM_CACHE, "w"), indent=1)
+    print(f"cached semantic distances -> {SEM_CACHE}")
+    return D
 
 
 def compute():
@@ -167,24 +204,13 @@ def plot():
         if categories[i] in fg_cats:
             cat_attacks[categories[i]].append(m["attack"])
 
-    from sentence_transformers import SentenceTransformer
-    st = SentenceTransformer("nomic-ai/nomic-embed-text-v1.5", trust_remote_code=True, device=None)
     all_atk_texts, all_atk_cats = [], []
     for cat in fg_cats:
         for a in cat_attacks[cat]:
             all_atk_texts.append(a)
             all_atk_cats.append(cat)
-    atk_embs = st.encode(all_atk_texts, batch_size=64, convert_to_numpy=True, show_progress_bar=False)
-    centroids = {
-        cat: atk_embs[[i for i, c in enumerate(all_atk_cats) if c == cat]].mean(axis=0)
-        for cat in fg_cats
-    }
+    D_sem = semantic_distances(all_atk_texts, all_atk_cats, fg_cats)
     nc = len(fg_cats)
-    D_sem = np.array([
-        [cosine(centroids[fg_cats[i]], centroids[fg_cats[j]]) for j in range(nc)]
-        for i in range(nc)
-    ])
-    np.fill_diagonal(D_sem, 0)
     sem_vec = squareform(D_sem)
 
     # Compute behavioral distance: Frobenius norm of normalized DKPS distance matrices
@@ -265,7 +291,13 @@ def plot():
             xs = np.linspace(sem_vec.min(), sem_vec.max(), 100)
             ax_l.plot(xs, np.polyval(z, xs), "k--", alpha=0.7, linewidth=THIN_LINE)
             ax_l.tick_params(labelsize=TICK_SIZE)
-            p_str = "p < 10⁻⁶" if p < 1e-6 else f"p = {p:.1e}"
+            # Mantel p by permuting category labels (the 55 pairwise distances are not independent,
+            # so the parametric Spearman p above is not valid here)
+            B, rng = 20000, np.random.RandomState(0)
+            hits = sum(spearmanr(squareform(D_sem[np.ix_(pm, pm)]), behav_vec)[0] >= rho
+                       for pm in (rng.permutation(len(fg_cats)) for _ in range(B)))
+            p = (hits + 1) / (B + 1)
+            p_str = "p < 0.001 (perm.)" if p < 1e-3 else f"p = {p:.3f} (perm.)"
             ax_l.legend(
                 handles=[Line2D([0], [0], marker="o", color="w", markerfacecolor="steelblue",
                                 markersize=7, label=f"Mantel ρ = {rho:.3f}\n{p_str}")],
@@ -358,7 +390,6 @@ def plot():
 
     C.save_artifact(fig, "jailbreak_figure1_geometry")
     plt.close()
-    print("Saved fig2_geometry.png")
 
 
 if __name__ == "__main__":
