@@ -1,0 +1,21 @@
+# Heavy raw data stays outside git. Locally these are symlinks into the original
+# jailbreak-dkps checkout; see README "Raw data".
+data/responses/*.json
+!data/responses/_attack_metadata.json
+data/embeddings
+data/embeddings_robustness
+data/system_prompt_study/responses
+data/system_prompt_study/embeddings
+data/model_results.json
+data/processed_dataset.json
+data/combined_file.json
+data/jailbreak_judges
+data/jailbreak_judges.zip
+.cache
+# exploratory (non-paper) figures written by step scripts
+artifacts/exploratory/
+# small DKPS matrices and the per-probe judge matrix ARE committed (repo ignores *.npy globally)
+!data/dkps/*.npy
+!data/scores_matrix.npy
+!data/system_prompt_study/dkps/*.npy
+data/attack_text_embeddings_nomic.json

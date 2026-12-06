@@ -1,0 +1,31 @@
+{
+ "n_targets": 55,
+ "n_devs": 21,
+ "chosen_space_counts": {
+  "3": 54,
+  "2": 1
+ },
+ "mean_reduction": {
+  "random_example": 0.2620661157024794,
+  "random_dev": 0.33165420438147714,
+  "near": 0.3421487603305786
+ },
+ "near_minus_random_dev": 0.0104945559491014,
+ "p_near_random_dev": 0.007210959048870293,
+ "random_dev_minus_random_example": 0.06958808867899778,
+ "p_random_dev_random_example": 6.905266801097031e-11,
+ "wins_near_vs_random_example": 50,
+ "binom_p_near_vs_random_example": 1.0679213069408887e-10,
+ "in_sample_mean_near_by_space": {
+  "1": 0.32653810835629016,
+  "2": 0.3421487603305785,
+  "3": 0.34912764003673097,
+  "4": 0.34031221303948583,
+  "6": 0.3373737373737375,
+  "8": 0.33774104683195605,
+  "12": 0.3305785123966942,
+  "16": 0.3404958677685951,
+  "full": 0.33076216712580353
+ },
+ "note": "transfer evaluated on the same 99 attacks used for defense optimization"
+}

@@ -1,0 +1,8 @@
+{
+  "n": 40,
+  "text_sim_reduction": 0.3598204264870931,
+  "dkps_nearest_reduction": 0.3802749719416386,
+  "random_reduction": 0.28893658810325473,
+  "oracle_reduction": 0.43860830527497197,
+  "p_value": 0.15619290126125274
+}

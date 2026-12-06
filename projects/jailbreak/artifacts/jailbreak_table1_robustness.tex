@@ -1,0 +1,25 @@
+\begin{tabular}{lcccccccccc}
+\toprule
+& \multicolumn{5}{c}{\textit{DKPS dimensionality} (\texttt{nomic})}
+& \multicolumn{5}{c}{\textit{Embedding model} ($d=8$)} \\
+\cmidrule(lr){2-6} \cmidrule(lr){7-11}
+& $d=1$ & $d=2$ & $d=4$ & $\mathbf{d=8}$ & $d=16$
+& \texttt{\textbf{nomic}} & \texttt{bge-lg} & \texttt{oai-sm} & \texttt{oai-lg} & \texttt{gemini} \\
+\midrule
+\multicolumn{11}{l}{\textit{DKPS}} \\
+$m=5$ & $+$0.005 & $+$0.018 & $+$0.029 & \textbf{$+$0.031} & $+$0.031
+        & \textbf{$+$0.031} & $+$0.027 & $+$0.036 & $+$0.038 & $+$0.035 \\
+$m=10$ & $-$0.045 & $-$0.033 & $-$0.012 & \textbf{$-$0.006} & $-$0.005
+        & \textbf{$-$0.006} & $-$0.011 & $-$0.006 & $-$0.003 & $-$0.007 \\
+$m=50$ & $-$0.093 & $-$0.087 & $-$0.056 & \textbf{$-$0.047} & $-$0.054
+        & \textbf{$-$0.047} & $-$0.050 & $-$0.048 & $-$0.045 & $-$0.048 \\
+\midrule
+\multicolumn{11}{l}{\textit{Ensemble}} \\
+$m=5$ & $+$0.045 & $+$0.048 & $+$0.051 & \textbf{$+$0.052} & $+$0.052
+        & \textbf{$+$0.052} & $+$0.050 & $+$0.054 & $+$0.054 & $+$0.053 \\
+$m=10$ & $+$0.018 & $+$0.020 & $+$0.022 & \textbf{$+$0.024} & $+$0.024
+        & \textbf{$+$0.024} & $+$0.022 & $+$0.023 & $+$0.023 & $+$0.022 \\
+$m=50$ & $+$0.002 & $+$0.003 & $+$0.003 & \textbf{$+$0.003} & $+$0.003
+        & \textbf{$+$0.003} & $+$0.003 & $+$0.003 & $+$0.003 & $+$0.003 \\
+\bottomrule
+\end{tabular}

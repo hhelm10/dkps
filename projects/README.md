@@ -13,6 +13,7 @@ Current projects:
 |---|---|
 | `trubric/` | Paper: "Task-efficient agent evaluation using cached traces" (ICLR 2027 submission). See `trubric/README.md`. |
 | `vantablack/` | Detecting colluding subnetworks from an outside observer's view. See `vantablack/README.md`. |
+| `jailbreak/` | Paper: behavioral geometry for jailbreak susceptibility prediction and defense transfer (NeurIPS 2026, poster). See `jailbreak/README.md`. |
 
 ## Standard project layout
 

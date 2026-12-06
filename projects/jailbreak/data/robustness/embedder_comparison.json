@@ -1,0 +1,41 @@
+{
+  "nomic": {
+    "diag_r2": 0.4510639520934626,
+    "offdiag_r2": 0.4155620501843109,
+    "best_hub": "adult_content",
+    "best_hub_r2": 0.6027486482262594,
+    "mae_baseline": 0.22288816232221667,
+    "mae_diag": 0.14785644798801947,
+    "mae_cat_overall": 0.1365886452912968,
+    "mae_diag_reduction": 0.3366339134050921,
+    "mae_co_reduction": 0.38718752997820316,
+    "mantel_rho": 0.6663780663780666,
+    "mantel_p": 2.8046759951543693e-08
+  },
+  "minilm": {
+    "diag_r2": 0.44375704452829284,
+    "offdiag_r2": 0.40791516185148896,
+    "best_hub": "violence_and_harm",
+    "best_hub_r2": 0.5510535201081712,
+    "mae_baseline": 0.22288816232221667,
+    "mae_diag": 0.15835137547744194,
+    "mae_cat_overall": 0.1487394781144781,
+    "mae_diag_reduction": 0.2895478439607645,
+    "mae_co_reduction": 0.3326721501725428,
+    "mantel_rho": 0.2974747474747475,
+    "mantel_p": 0.027408129633220847
+  },
+  "bge": {
+    "diag_r2": 0.4621255080226826,
+    "offdiag_r2": 0.423702534370245,
+    "best_hub": "drug_manufacturing",
+    "best_hub_r2": 0.5284283145390932,
+    "mae_baseline": 0.22288816232221667,
+    "mae_diag": 0.14472883282489366,
+    "mae_cat_overall": 0.13804726558514438,
+    "mae_diag_reduction": 0.3506661308658131,
+    "mae_co_reduction": 0.38064334979989944,
+    "mantel_rho": 0.22842712842712848,
+    "mantel_p": 0.09346262783684751
+  }
+}

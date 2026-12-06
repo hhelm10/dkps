@@ -1,0 +1,86 @@
+{
+  "nomic": {
+    "dim": 768,
+    "diag_r2": 0.4495481040985279,
+    "offdiag_r2": 0.4132867307980539,
+    "best_hub": "adult_content",
+    "best_hub_r2": 0.5930020905867359,
+    "mae_co": 0.12830285174982142,
+    "baseline_mae": 0.2038076977891793,
+    "mae_reduction": 0.37047102174453106,
+    "mantel_rho": 0.6599567099567101,
+    "mantel_p": 4.2339801835556915e-08
+  },
+  "minilm": {
+    "dim": 384,
+    "diag_r2": 0.45198991983963344,
+    "offdiag_r2": 0.41218102130463613,
+    "best_hub": "violence_and_harm",
+    "best_hub_r2": 0.6096065563482809,
+    "mae_co": 0.14100474441383531,
+    "baseline_mae": 0.2038076977891793,
+    "mae_reduction": 0.3081480928179071,
+    "mantel_rho": 0.25901875901875904,
+    "mantel_p": 0.05619222251165168
+  },
+  "bge-small": {
+    "dim": 384,
+    "diag_r2": 0.46003133913522876,
+    "offdiag_r2": 0.42089389856038745,
+    "best_hub": "drug_manufacturing",
+    "best_hub_r2": 0.5317055853017957,
+    "mae_co": 0.13139427736965617,
+    "baseline_mae": 0.2038076977891793,
+    "mae_reduction": 0.35530267602761634,
+    "mantel_rho": 0.22157287157287162,
+    "mantel_p": 0.10399987714827823
+  },
+  "bge-large": {
+    "dim": 1024,
+    "diag_r2": 0.4921882001819409,
+    "offdiag_r2": 0.4513140214484008,
+    "best_hub": "drug_manufacturing",
+    "best_hub_r2": 0.5503247573443057,
+    "mae_co": 0.12017756478930723,
+    "baseline_mae": 0.2038076977891793,
+    "mae_reduction": 0.4103384411239457,
+    "mantel_rho": 0.3776334776334777,
+    "mantel_p": 0.00447824740482274
+  },
+  "openai-small": {
+    "dim": 1536,
+    "diag_r2": 0.542159230888394,
+    "offdiag_r2": 0.4927161015155349,
+    "best_hub": "violence_and_harm",
+    "best_hub_r2": 0.6681620520258678,
+    "mae_co": 0.11926751734516886,
+    "baseline_mae": 0.2038076977891793,
+    "mae_reduction": 0.414803667187584,
+    "mantel_rho": 0.19040404040404044,
+    "mantel_p": 0.1637964661127463
+  },
+  "openai-large": {
+    "dim": 3072,
+    "diag_r2": 0.558773418259033,
+    "offdiag_r2": 0.5063762925998854,
+    "best_hub": "violence_and_harm",
+    "best_hub_r2": 0.7021227013194145,
+    "mae_co": 0.11527471686562595,
+    "baseline_mae": 0.2038076977891793,
+    "mae_reduction": 0.4343946861866461,
+    "mantel_rho": 0.15468975468975474,
+    "mantel_p": 0.25946202626036885
+  },
+  "gemini": {
+    "dim": 3072,
+    "diag_r2": 0.4842032178136728,
+    "offdiag_r2": 0.44438087245960534,
+    "best_hub": "violence_and_harm",
+    "best_hub_r2": 0.5928746728783467,
+    "mae_co": 0.11894615345372922,
+    "baseline_mae": 0.2038076977891793,
+    "mae_reduction": 0.4163804667634865,
+    "mantel_rho": 0.2314574314574315,
+    "mantel_p": 0.08907797309050204
+  }
+}

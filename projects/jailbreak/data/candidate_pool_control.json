@@ -1,0 +1,46 @@
+{
+  "keyword": {
+    "targets": 51,
+    "best_fixed_defense": "nvidia_nemotron-nano-9b-v2",
+    "dev_meanASR_min": 0.14603636363636363,
+    "dev_meanASR_max": 0.3199393939393939,
+    "near_vs_random": {
+      "n": 51,
+      "near": 0.29308377896613186,
+      "random": 0.2554077987724814,
+      "delta": 0.0376759801936505,
+      "p": 0.000369819344553293
+    },
+    "near_vs_fixed": {
+      "n": 25,
+      "near": 0.2664,
+      "fixed*": 0.2786909090909091,
+      "delta": -0.01229090909090908,
+      "p": 0.7669021938538004
+    },
+    "distance_reduction_rho": -0.10663687762782369,
+    "distance_reduction_p": 0.006142153117805839
+  },
+  "llm": {
+    "targets": 51,
+    "best_fixed_defense": "openai_gpt-4o",
+    "dev_meanASR_min": 0.03767045454545455,
+    "dev_meanASR_max": 0.10303030303030304,
+    "near_vs_random": {
+      "n": 51,
+      "near": 0.18374331550802142,
+      "random": 0.1683911540980827,
+      "delta": 0.015352161409938676,
+      "p": 9.54970580280966e-05
+    },
+    "near_vs_fixed": {
+      "n": 32,
+      "near": 0.1725,
+      "fixed*": 0.1738636363636364,
+      "delta": -0.0013636363636363605,
+      "p": 0.8095571539931743
+    },
+    "distance_reduction_rho": -0.0929040039026891,
+    "distance_reduction_p": 0.016884981264829037
+  }
+}
