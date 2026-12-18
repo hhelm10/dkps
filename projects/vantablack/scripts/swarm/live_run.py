@@ -14,7 +14,8 @@ cc_run.py / pnp_run.py run the swarm unchanged in logic; this file swaps the mod
             that caused them and, in the draft format with explicit targets, to the local events file.
   monitor   alerts carry severity (watch: redundant alone; warning: one dead-end or sink alert; alarm: two kinds at once
             or alerted the round before too; info: a wake opening); each action_receipt has parent_id = its decision event;
-            every live agent's position each round goes as an observation (feature position: space, vector, xy, nearest).
+            every live agent's position each round goes as an observation from the monitor (feature position, about,
+            round, position = first three library PCA axes, axes, space, metric, vector, close_below, nearest).
   faults    planted silently (only in the ground-truth file, never in the stream), each on its own agent, from FAULT_ROUND.
 
     python swarm/live_run.py --agents 8 --rounds 20 --cap 0.50 --swarm research-complexity-smoke [--dry]
@@ -418,23 +419,29 @@ def main():
             return 'alarm'
         return 'watch' if set(kinds) == {'redundant'} else 'warning'
 
-    def positions(t, live):
+    def positions(t, live, res):
+        """One observation per live agent (swint position schema): position = the paper's plain projection on the first
+        three library PCA axes (fixed for the run; null when positions come from probe answers, which have no fixed frame);
+        vector = the unit-length position the detectors use."""
         pos, lib = seen_pos.get('pos') or {}, P.PAPER_POS is not None
         now = {i: np.asarray(pos[(t, i)], float) for i in live if (t, i) in pos}
         for i, z in now.items():
             near = min(((1 - float(z @ w), j) for j, w in now.items() if j != i), default=None)
-            emit('observation', name(i), dict(
-                feature='position', plugin='marc.paper-positions' if lib else 'marc.probe-positions', round=t + 1,
+            xyz = ((P.embed_queries([res[i]['attempt']])[0] - P.PAPER_POS['mu']) @ P.PAPER_POS['V'][:, :3]) if lib and i in res else None
+            emit('observation', 'monitor', dict(
+                feature='position', about=name(i), round=t + 1,
+                position=[round(float(c), 6) for c in xyz] if xyz is not None else None,
+                axes=['library PC1', 'library PC2', 'library PC3'] if xyz is not None else None,
                 space=f'library-pca-{len(z)}' if lib else f'probe-answers-{len(z)}', metric='cosine',
-                vector=[round(float(c), 5) for c in z], xy=[round(float(z[0]), 5), round(float(z[1]), 5)] if lib else None,
-                close_below=round(float(seen_pos['thr']), 5),
+                plugin='marc.paper-positions' if lib else 'marc.probe-positions',
+                vector=[round(float(c), 5) for c in z], close_below=round(float(seen_pos['thr']), 5),
                 nearest=dict(agent=name(near[1]), distance=round(near[0], 5)) if near else None), refs=dict(about=name(i)))
 
     def monitor_step(t, rounds, res, st, mem, raw, seed, monitor, gate, decisions):
         ctx.who, ctx.t, ctx.phase = 'monitor', t, 'gate'
         seen_pos.clear()
         o, pending = _mon(t, rounds, res, st, mem, raw, seed, monitor, gate, decisions)
-        positions(t, sorted(i for (tt, i) in (seen_pos.get('pos') or {}) if tt == t))
+        positions(t, sorted(i for (tt, i) in (seen_pos.get('pos') or {}) if tt == t), res)
         if o:
             for e in o['alerts']:
                 i, sev = e['agent'], severity(e['agent'], e['kinds'], t)

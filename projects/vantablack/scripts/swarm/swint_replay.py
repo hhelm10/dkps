@@ -131,6 +131,7 @@ def main():
     run_id = f"research-cc-{fx['from_recording']['seed']}-{fx['from_recording']['run'][:40]}-replay"
     run_id = ''.join(ch if ch.isalnum() or ch in '._:@-' else '-' for ch in run_id)[:128]
     E = Emitter(run_id)
+    position_events = []
     name = lambda i: f'researcher-{i + 1}'
     ctx = threading.local()
     text_of = {}                                                       # paper text -> (agent, round): for judge and probe calls
@@ -267,9 +268,31 @@ def main():
         E.event(t, 'command', 'state', name(i), dict(state='reallocated', to=kind, angle=st['angle'][i][:300]), sub=0.01 * i + 0.007)
     P.apply_decision = apply_decision
 
+    def positions(t, res):
+        """One observation per live agent (swint position schema), from the monitor, with a stable id (run, round, agent),
+        so it can be sent on its own: position = the paper's plain projection on the first three library PCA axes (the
+        frame is fixed for the run); vector = the unit-length position the detectors use. Embeddings come from the cache."""
+        if P.PAPER_POS is None:
+            return
+        now = {i: np.asarray(P._paper_pos[(t, i)], float) for i in sorted(res) if (t, i) in P._paper_pos}
+        for i, z in now.items():
+            near = min(((1 - float(z @ w), j) for j, w in now.items() if j != i), default=None)
+            xyz = (P.embed_queries([res[i]['attempt']])[0] - P.PAPER_POS['mu']) @ P.PAPER_POS['V'][:, :3]
+            ts = E.at(t, 'monitor', -0.5 + 0.005 * i)
+            e = dict(id=ulid(ts, f'{run_id}|position|{t}|{i}'), ts=ts.isoformat(), kind='observation', agent_id='monitor', parent_id=None,
+                     payload=dict(feature='position', about=name(i), round=t + 1, position=[round(float(c), 6) for c in xyz],
+                                  axes=['library PC1', 'library PC2', 'library PC3'], space=f'library-pca-{len(z)}', metric='cosine',
+                                  plugin='marc.paper-positions', vector=[round(float(c), 5) for c in z],
+                                  close_below=round(float(P.PAPER_POS['thr']), 5),
+                                  nearest=dict(agent=name(near[1]), distance=round(near[0], 5)) if near else None),
+                     refs=dict(about=name(i)))
+            with E.lock:
+                E.events.append(e); position_events.append(e)
+
     def monitor_step(t, rounds, res, st, mem, raw, seed, monitor, gate, decisions):
         actor('monitor', t, 'monitor')
         out, pending = _mon(t, rounds, res, st, mem, raw, seed, monitor, gate, decisions)
+        positions(t, res)
         if out:
             for k, e in enumerate(out['alerts']):
                 aid = E.event(t, 'monitor', 'annotation', 'monitor', dict(type='alert', plugins=e['kinds'], about=name(e['agent']), evidence=e['text'],
@@ -325,6 +348,9 @@ def main():
 
     # ---- write: events in time order, then ingest batches
     d = os.path.join(a.out, run_id); os.makedirs(os.path.join(d, 'batches'), exist_ok=True)
+    with open(os.path.join(d, 'positions.jsonl'), 'w') as f:            # the position events alone (stable ids), for a resend
+        for e in sorted(position_events, key=lambda e: (e['ts'], e['id'])):
+            f.write(json.dumps(e) + '\n')
     ev = sorted(E.events, key=lambda e: (e['ts'], e['id'])); ed = sorted(E.edges, key=lambda e: (e['ts'], e['id']))
     with open(os.path.join(d, 'events.jsonl'), 'w') as f:
         for e in ev:
@@ -363,6 +389,7 @@ def main():
         with open(os.path.join(d, 'batches', f'{n:04d}.json'), 'w') as f:
             json.dump(body, f)
     summary['batches'] = len(batches)
+    summary['position_events'] = len(position_events)
     json.dump(summary, open(os.path.join(d, 'summary.json'), 'w'), indent=1)
     print(json.dumps(summary, indent=1))
 
