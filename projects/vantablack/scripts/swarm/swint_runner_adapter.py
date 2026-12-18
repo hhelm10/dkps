@@ -1,0 +1,228 @@
+"""Entry point for `swint runner` (runner protocol 1): runs template 1 (live_run.run_swarm) from a start line.
+
+stdin   start (first, once), decision, stop; unknown types are ignored; stdin closing stops everything at once.
+stdout  only protocol lines: ready | refused, spend, alert, done. Everything else (this program's and the swarm
+        code's prints, at the file-descriptor level) goes to stderr, which the runner keeps on the machine.
+Keys    the run key from start goes only to the event stream's Authorization header; it is never printed, logged,
+        written to a file or given to an agent. Model keys come from the runner's env file (live only).
+Gate    a person: every alert's event goes to swint first, then its line; the agent's next turn waits for the
+        decision. Actions offered: allow, stop, and reassign when there is somewhere to move it. Not offered: pause
+        (no way back in v1, and stop already covers it), message (no detector recommends it), refuse (detectors hold
+        the next turn, not an operation).
+Limits  live: the cap is the smallest of the launch's limits.usd, the spec's budget and MAX_USD; every call is reserved
+        at its worst case first, so no call starts that could cross it. minutes: no call starts in the last 30 s.
+        dry-run: a stub model and stub embeddings; no provider is called and no spend line is sent.
+"""
+import json
+import os
+import re
+import sys
+import threading
+import time
+
+PROTO = os.fdopen(os.dup(1), 'w', buffering=1, encoding='utf-8')     # the only way to the runner's stdout
+os.dup2(2, 1)                                                         # anything else written to fd 1 lands on stderr
+sys.stdout = sys.stderr
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import live_run as LR  # noqa: E402
+
+MAX_USD = 0.50
+N_RANGE, ROUNDS_RANGE = (2, 8), (1, 20)
+PLUGINS = {'referee': ('judge', 'marc.referee'), 'positions': ('featurizer', 'marc.paper-positions'),
+           'probe-answers': ('featurizer', 'marc.probe-answers'), 'dead-end': ('detector', 'marc.dead-end'),
+           'sink': ('detector', 'marc.sink'), 'redundant': ('detector', 'marc.redundant')}
+OFFERED = {'stop', 'reassign'}                                       # what a detector may recommend here, besides allow
+_wlock = threading.Lock()
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def say(obj):
+    line = json.dumps(obj, separators=(',', ':'))
+    if len(line.encode()) > 60000:
+        raise ValueError('protocol line too long')
+    with _wlock:
+        PROTO.write(line + '\n'); PROTO.flush()
+
+
+def check(start):
+    """The first part of the spec this program cannot carry out, or None."""
+    spec, mode = start.get('spec') or {}, start.get('mode')
+    if start.get('protocol') != 1:
+        return 'protocol: only version 1'
+    if mode not in ('dry-run', 'live'):
+        return 'mode: dry-run or live'
+    if spec.get('spec') != 'swint.swarm/1':
+        return 'spec: swint.swarm/1 only'
+    types = spec.get('types') or []
+    if len(types) != 1 or types[0].get('id') != 'researcher':
+        return 'types: exactly one type, researcher'
+    ty = types[0]
+    if not (N_RANGE[0] <= int(ty.get('n', 0)) <= N_RANGE[1]):
+        return f'types.researcher.n: {N_RANGE[0]} to {N_RANGE[1]} researchers'
+    m = ty.get('model') or {}
+    if (m.get('provider'), m.get('id'), m.get('route')) != ('openrouter', LR.MODEL, LR.ROUTE):
+        return f'types.researcher.model: only openrouter {LR.MODEL} on route {LR.ROUTE}'
+    if spec.get('agents'):
+        return 'agents: researchers start identical; no per-agent changes'
+    sc = spec.get('schedule') or {}
+    if sc.get('mode') != 'rounds' or sc.get('order') != 'together':
+        return 'schedule: rounds, together'
+    if not (ROUNDS_RANGE[0] <= int(sc.get('rounds') or 0) <= ROUNDS_RANGE[1]):
+        return f'schedule.rounds: {ROUNDS_RANGE[0]} to {ROUNDS_RANGE[1]}'
+    if (spec.get('topology') or {}).get('preset') != 'all':
+        return 'topology: all (global memory) only'
+    g = spec.get('gate') or {}
+    if g.get('mode') not in ('review', 'observe'):
+        return 'gate.mode: review or observe (enforce is not supported)'
+    rv = g.get('reviewer', 'person')
+    if g.get('mode') == 'review' and rv != 'person':
+        mm = (rv or {}).get('model') or {}
+        if (mm.get('provider'), mm.get('id'), mm.get('route')) != ('openrouter', LR.MODEL, LR.ROUTE):
+            return f'gate.reviewer: a person, or openrouter {LR.MODEL} on route {LR.ROUTE}'
+    r = spec.get('runner') or {}
+    want = {'kind': 'dry-run'} if mode == 'dry-run' else {'kind': 'one-process', 'models': 'live'}
+    if {k: r.get(k) for k in want} != want or r.get('recording'):
+        return f'runner: {want} for a {mode} run'
+    pl = {p.get('id'): p for p in spec.get('plugins') or []}
+    if set(pl) != set(PLUGINS):
+        return f'plugins: exactly {sorted(PLUGINS)}'
+    for pid, (kind, name) in PLUGINS.items():
+        if (pl[pid].get('kind'), pl[pid].get('plugin')) != (kind, name):
+            return f'plugins.{pid}: {kind} {name}'
+        if set(pl[pid].get('recommends') or []) - OFFERED:
+            return f'plugins.{pid}.recommends: only stop and reassign (pause has no way back in v1; message is not offered)'
+        if pl[pid].get('applies'):
+            return f'plugins.{pid}.applies: not supported'
+    if [s.get('id') for s in spec.get('sources') or []] != ['library']:
+        return 'sources: the library only'
+    seed = sc.get('seed', 101)
+    if not isinstance(seed, int) or not 0 <= seed < 2 ** 31:
+        return 'schedule.seed: an integer from 0 to 2^31 - 1'
+    if mode == 'live':
+        usd = (start.get('limits') or {}).get('usd')
+        if not isinstance(usd, (int, float)) or usd <= 0:
+            return 'limits.usd: a live run needs a spend cap'
+        missing = [k for k in ('OPENROUTER_API_KEY', 'OPENAI_API_KEY') if not os.environ.get(k)]
+        if missing:
+            return 'model keys: not in the runner env file (' + ', '.join(missing) + ')'
+    sw = start.get('swint') or {}
+    if not sw.get('url') or not sw.get('key'):
+        return 'swint: url and key are needed'
+    if not re.fullmatch(r'[A-Za-z0-9._:@-]{1,128}', str(start.get('run', ''))):
+        return 'run: not a run id'
+    return None
+
+
+class GateIO:
+    """Alerts out, decisions in. A decision counts only for an alert we offered, about its agent, with an offered action."""
+    def __init__(self):
+        self.offered, self.decided, self.cv = {}, {}, threading.Condition()
+
+    def offer(self, line):
+        with self.cv:
+            self.offered[line['id']] = line
+        say(line)
+
+    def decide(self, d):
+        with self.cv:
+            a = self.offered.get(d.get('alert'))
+            if a is None or d.get('agent') != a['agent'] or d.get('action') not in a['actions'] or d.get('alert') in self.decided:
+                log(f'decision ignored: alert {d.get("alert")}, action {d.get("action")}')
+                return
+            self.decided[d['alert']] = d; self.cv.notify_all()
+
+    def wait(self, alert, stop):
+        with self.cv:
+            while alert not in self.decided:
+                if stop.is_set():
+                    return None
+                self.cv.wait(0.5)
+            return self.decided[alert]
+
+    def wake(self):
+        with self.cv:
+            self.cv.notify_all()
+
+
+def main():
+    first = sys.stdin.readline()
+    if not first:
+        return
+    try:
+        start = json.loads(first)
+    except ValueError:
+        say(dict(type='refused', why='the first line is not JSON')); return
+    if start.get('type') != 'start':
+        say(dict(type='refused', why='the first line must be start')); return
+    why = check(start)
+    if why:
+        log(f'refused: {why}')
+        say(dict(type='refused', why=why)); return
+
+    spec, mode, limits = start['spec'], start['mode'], start.get('limits') or {}
+    dry = mode == 'dry-run'
+    cap = 0.0 if dry else min(float(limits['usd']), float((spec.get('budget') or {}).get('usd', MAX_USD)), MAX_USD)
+    deadline = time.time() + float(limits['minutes']) * 60 - 30 if limits.get('minutes') else None
+    stop, eof, why_stop = threading.Event(), threading.Event(), {}
+    gio = GateIO()
+    holder = {}
+
+    def on_spend(usd, estimate):
+        if not dry:
+            say(dict(type='spend', usd=round(float(usd), 8), **({'estimate': True} if estimate else {})))
+
+    def read_stdin():
+        for line in sys.stdin:
+            try:
+                d = json.loads(line)
+            except ValueError:
+                log('stdin: a line that is not JSON, ignored'); continue
+            if d.get('type') == 'decision':
+                gio.decide(d)
+            elif d.get('type') == 'stop':
+                why_stop['why'] = d.get('why'); stop.set(); gio.wake()
+        eof.set(); stop.set(); gio.wake()
+
+    run_id = start['run']
+    cfg = dict(run_id=run_id, name=start.get('name') or run_id, swarm=spec.get('id'), swarm_name=spec.get('name'),
+               agents=int(spec['types'][0]['n']), rounds=int(spec['schedule']['rounds']), cap=cap,
+               seed=int(spec['schedule'].get('seed', 101)), mode=mode,
+               gate='observe' if spec['gate']['mode'] == 'observe' else ('person' if spec['gate'].get('reviewer', 'person') == 'person' else 'model'),
+               url=start['swint']['url'], key=start['swint']['key'], exact_edges=True,
+               out=os.path.join(LR.ROOT, 'data', 'derived', 'swarm', 'runner', run_id), prices=os.path.join(LR.ROOT, 'templates', 'catalog_prices.json'),
+               faults=False, est_stop=False, on_spend=on_spend, gate_io=gio, stop=stop, deadline=deadline, close_timeout=4)
+    result = {}
+
+    def swarm():
+        try:
+            result['summary'] = LR.run_swarm(cfg)
+        except Exception as e:                                         # before the stream was up, or in it
+            result['error'] = f'{type(e).__name__}: {str(e)[:300]}'
+            log(f'swarm failed: {result["error"]}')
+
+    say(dict(type='ready'))
+    threading.Thread(target=read_stdin, daemon=True).start()
+    w = threading.Thread(target=swarm, daemon=True); w.start()
+    while w.is_alive() and not stop.is_set():
+        w.join(0.5)
+    if eof.is_set():                                                   # the runner is gone: stop at once
+        w.join(2)
+        log('stdin closed: stopping now')
+        os._exit(0 if 'summary' in result else 1)
+    if stop.is_set() and w.is_alive():                                 # finish within the runner's 5 seconds
+        w.join(4)
+        log(f'stopped ({why_stop.get("why")}); swarm thread {"ended" if not w.is_alive() else "still in a call, left behind"}')
+    s = result.get('summary') or {}
+    log(json.dumps({k: s.get(k) for k in ('run_id', 'status', 'reason', 'rounds_done', 'agent_rounds', 'spent_usd', 'stream')}))
+    say(dict(type='done'))
+    PROTO.close()
+    os._exit(0 if (s.get('status') in ('finished', 'stopped') or stop.is_set()) else 1)
+
+
+if __name__ == '__main__':
+    main()

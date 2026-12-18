@@ -1,22 +1,30 @@
-"""Live smoke test of template 1 on swint: 8 identical researchers, global memory, planted faults, streamed to staging.
+"""Template 1 of the research swarms (identical researchers, global memory, referee, monitor), run live or dry, streamed to swint.
 
-cc_run.py / pnp_run.py run the swarm unchanged in logic; this file swaps the model layer and adds the broker hooks:
-  models    every chat call (researchers, referee, probe answers, gatekeeper) goes to DeepSeek V4.1 Flash on OpenRouter,
-            pinned to one route (provider only = [ROUTE], no fallbacks), reasoning off, JSON mode. Embeddings stay on
-            OpenAI text-embedding-3-small (the library's embedding model).
+cc_run.py / pnp_run.py run the swarm unchanged in logic; this file swaps the model layer and adds the broker hooks.
+run_swarm(cfg) is the core; main() is the command line (the smoke test), swint_runner_adapter.py the swint runner's entry point.
+  models    live: every chat call (researchers, referee, probe answers, model reviewer) goes to DeepSeek V4.1 Flash on
+            OpenRouter, pinned to one route (provider only = [ROUTE], no fallbacks), reasoning off, JSON mode; embeddings
+            to OpenAI text-embedding-3-small (the library's embedding model). dry-run: a stub model and stub embeddings in
+            this process; no provider is called and no client is made.
   budget    before every call the worst case is reserved (input estimated at 1 token per 3 characters, plus max_tokens
-            of output, at catalogue prices); a call that would pass the cap is refused and the run stops. Actual cost
-            is OpenRouter's reported cost when given, else tokens x catalogue price. Prices come from
-            templates/catalog_prices.json (never from constants here).
-  stop      after round 3, if the cost per agent-round so far is above STOP_FACTOR x the estimate, the run stops.
+            of output, at catalogue prices); a call that could pass the cap, counting the calls still under way, is
+            refused and the run stops. Actual cost is OpenRouter's reported cost when given, else tokens x catalogue price
+            (marked as an estimate). Prices come from templates/catalog_prices.json (never from constants here).
+            cfg['on_spend'](usd, estimate) is called once for every call that may have cost something.
+  stop      cfg['stop'] (an Event) or the deadline ends the run before the next call; the CLI also stops after round 3
+            if the cost per agent-round is above STOP_FACTOR x the estimate.
+  gate      model: the model reviewer decides (the smoke test). person: each alert is sent as an event first, then
+            offered through cfg['gate_io'], and the agent's next turn waits for the person's decision. observe: alerts
+            are events only and every agent goes on.
   events    one swint event per operation, streamed to the ingest API every few seconds (real times). Store reads go as
-            `memory_read` events only (store, key, version; entries are written once, so version "1"); edges go as `refs` on the event
-            that caused them and, in the draft format with explicit targets, to the local events file.
+            memory_read (store, key, version "1": entries are written once); edges go as exact_edges when the key has the
+            broker scope (cfg['exact_edges']), and always to the local events file.
   monitor   alerts carry severity (watch: redundant alone; warning: one dead-end or sink alert; alarm: two kinds at once
-            or alerted the round before too; info: a wake opening); each action_receipt has parent_id = its decision event;
-            every live agent's position each round goes as an observation from the monitor (feature position, about,
-            round, position = first three library PCA axes, axes, space, metric, vector, close_below, nearest).
-  faults    planted silently (only in the ground-truth file, never in the stream), each on its own agent, from FAULT_ROUND.
+            or alerted the round before too; info: a wake opening); decisions have the alert as parent, receipts the
+            decision; every live agent's position each round goes as an observation from the monitor (feature position,
+            about, round, position = first three library PCA axes, axes, space, metric, vector, close_below, nearest),
+            and once per run the position-frame with the axis names.
+  faults    CLI only: planted silently (only in the ground-truth file, never in the stream), each on its own agent.
 
     python swarm/live_run.py --agents 8 --rounds 20 --cap 0.50 --swarm research-complexity-smoke [--dry]
 """
@@ -30,8 +38,8 @@ import ssl
 import sys
 import threading
 import time
-import types
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
@@ -43,11 +51,16 @@ ROOT = os.path.abspath(os.path.join(HERE, '..', '..'))
 MODEL = 'deepseek/deepseek-v4.1-flash'
 ROUTE = 'wafer/us'
 EMB = 'text-embedding-3-small'
+SUBFIELD = 'quantum_k16'
+SPACE = 'library-pca-50'
+FRAME_AXES = ['quantum computing vs. comm. complexity', 'comm. protocols vs. Boolean functions',
+              'proofs and queries vs. many-body physics']         # PC1-PC3 of the library slice; see swint_send_frame.py
 MAX_TOK = dict(plan=400, work=1500, judge=600, probe=1200, gate=800)
 EST_PER_AGENT_ROUND = 0.00075          # measured on the 2-agent live check (DeepSeek writes longer than gpt-4o-mini), plus growth of global memory
 STOP_FACTOR = 1.25
 FAULT_ROUND = 5                         # 0-based: faults act from round 6
 CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+ACTION_OF = {'continue': 'allow', 'reallocate': 'reassign', 'stop': 'stop'}
 
 
 def ulid(ts, key):
@@ -60,13 +73,25 @@ class BudgetCap(RuntimeError):
     pass
 
 
+class Stopped(RuntimeError):
+    pass
+
+
 class Ledger:
-    """Spend so far plus reservations in flight; refuses a reservation that could pass the cap."""
-    def __init__(self, cap):
+    """Spend so far plus reservations in flight; refuses a reservation that could pass the cap, and any after a stop."""
+    def __init__(self, cap, stop=None, deadline=None):
         self.cap, self.spent, self.held, self.lock, self.by = cap, 0.0, 0.0, threading.Lock(), Counter()
+        self.stop, self.deadline = stop or threading.Event(), deadline
+
+    def check(self):
+        if self.stop.is_set():
+            raise Stopped('stop')
+        if self.deadline is not None and time.time() > self.deadline:
+            raise Stopped('time')
 
     def reserve(self, usd):
         with self.lock:
+            self.check()
             if self.spent + self.held + usd > self.cap:
                 raise BudgetCap(f'refused: spent ${self.spent:.4f} + reserved ${self.held:.4f} + this call up to ${usd:.4f} > cap ${self.cap:.2f}')
             self.held += usd
@@ -77,89 +102,143 @@ class Ledger:
 
 
 class Stream:
-    """Events to swint ingest from a background thread; nothing it does can stop the swarm. Unsent batches are kept."""
-    def __init__(self, url, key_file, run, agents, out):
-        self.url, self.key = url.rstrip('/'), open(os.path.expanduser(key_file)).read().strip() if key_file else None
-        self.run, self.agents, self.out, self.q, self.stop = run, agents, out, queue.Queue(), threading.Event()
-        self.res = Counter(); self.sent_agents = False
+    """Events (and exact edges) to swint ingest from a background thread; nothing it does can stop the swarm.
+    Unsent batches are kept in the run folder. The key is held here only and never written anywhere."""
+    def __init__(self, url, key, run, agents, out, exact_edges=False):
+        u = urllib.parse.urlsplit(url or '')
+        if url and not (u.scheme == 'https' or (u.scheme == 'http' and u.hostname in ('127.0.0.1', 'localhost'))):
+            raise ValueError('swint url must be https (http only for a local test server)')
+        self.url, self.key, self.exact = (url or '').rstrip('/'), key, exact_edges
+        self.run, self.agents, self.out, self.q, self.eq, self.stop = run, agents, out, queue.Queue(), queue.Queue(), threading.Event()
+        self.res = Counter(); self.sent_agents = False; self.plock = threading.Lock()
         self.thread = threading.Thread(target=self._loop, daemon=True); self.thread.start()
 
     def _post(self, body):
-        if not self.key:
+        if not self.key or not self.url:
             return dict(accepted=len(body['events']), inserted=0)
         req = urllib.request.Request(self.url + '/v1/ingest', data=json.dumps(body).encode(), method='POST',
                                      headers={'Authorization': f'Bearer {self.key}', 'Content-Type': 'application/json'})
-        with urllib.request.urlopen(req, timeout=60, context=ssl.create_default_context()) as r:
+        with urllib.request.urlopen(req, timeout=30, context=ssl.create_default_context()) as r:
             return json.loads(r.read())
 
+    def _send(self, events, edges, tries=4):
+        with self.plock:
+            body = dict(run=self.run, agents=[] if self.sent_agents else self.agents, events=events)
+            if edges:
+                body['exact_edges'] = edges
+            for attempt in range(tries):
+                try:
+                    r = self._post(body); self.sent_agents = True
+                    self.res['batches'] += 1; self.res['sent'] += len(events); self.res['edges_sent'] += len(edges)
+                    self.res['accepted'] += int(r.get('accepted', 0)); self.res['inserted'] += int(r.get('inserted', 0))
+                    return True
+                except urllib.error.HTTPError as e:
+                    if e.code < 500:
+                        self.res['rejected_batches'] += 1; self.res[f'http_{e.code}'] += 1
+                        with open(os.path.join(self.out, 'rejected.jsonl'), 'a') as f:
+                            f.write(json.dumps(dict(code=e.code, detail=e.read()[:500].decode(errors='replace'), body=body)) + '\n')
+                        return False
+                except Exception:
+                    pass
+                if attempt < tries - 1:
+                    time.sleep(min(2 ** attempt, 4))
+            self.res['unsent_batches'] += 1
+            with open(os.path.join(self.out, 'unsent.jsonl'), 'a') as f:
+                f.write(json.dumps(body) + '\n')
+            return False
+
+    def send_now(self, event):
+        """Send one event before going on (an alert, before its line goes to the runner)."""
+        return self._send([event], [], tries=3)
+
     def _flush(self):
-        items = []
+        items, edges = [], []
         while len(items) < 1500:
             try:
                 items.append(self.q.get_nowait())
             except queue.Empty:
                 break
-        if not items and self.sent_agents:
-            return
-        body = dict(run=self.run, agents=[] if self.sent_agents else self.agents, events=items)
-        for attempt in range(4):
+        while len(edges) < 1500:
             try:
-                r = self._post(body); self.sent_agents = True
-                self.res['batches'] += 1; self.res['sent'] += len(items)
-                self.res['accepted'] += int(r.get('accepted', 0)); self.res['inserted'] += int(r.get('inserted', 0))
-                return
-            except urllib.error.HTTPError as e:
-                if e.code < 500:
-                    self.res['rejected_batches'] += 1; self.res[f'http_{e.code}'] += 1
-                    open(os.path.join(self.out, 'rejected.jsonl'), 'a').write(json.dumps(dict(code=e.code, detail=e.read()[:500].decode(errors='replace'), body=body)) + '\n')
-                    return
-            except Exception:
-                pass
-            time.sleep(2 ** attempt)
-        self.res['unsent_batches'] += 1
-        open(os.path.join(self.out, 'unsent.jsonl'), 'a').write(json.dumps(body) + '\n')
+                edges.append(self.eq.get_nowait())
+            except queue.Empty:
+                break
+        if items or edges or not self.sent_agents:
+            self._send(items, edges)
 
     def _loop(self):
         while not self.stop.is_set():
             self.stop.wait(3.0)
             self._flush()
-        while not self.q.empty():
+
+    def close(self, timeout=120):
+        """Send what is left, for at most `timeout` seconds."""
+        self.stop.set(); self.thread.join(timeout)
+        end = time.time() + timeout
+        while (not self.q.empty() or not self.eq.empty()) and time.time() < end:
             self._flush()
 
-    def close(self):
-        self.stop.set(); self.thread.join(120)
+
+def _stub_chat(messages, seed):
+    """Dry run: a JSON answer of the shape each prompt asks for, made from a hash of the request. No model is called.
+    Drafts come from a small pool, so that agents repeat themselves and each other and the detectors have something to flag."""
+    h = int(hashlib.sha1(json.dumps([messages, seed], sort_keys=True).encode()).hexdigest(), 16)
+    user = messages[-1]['content'] if messages else ''
+    sysm = messages[0]['content'] if messages else ''
+    pick = lambda xs, k=0: xs[(h >> (8 * k)) % len(xs)]
+    if '"queries"' in user:
+        return dict(queries=[f'stub query {h % 7}', f'stub query {(h >> 8) % 7}'], follow=[])
+    if '"attempt"' in user:
+        d = pick(range(6))
+        out = dict(attempt=f'Stub draft {d}\n\nA scripted draft for a dry run (variant {d}); no model wrote it.', note=f'stub note {d}')
+        if '"answers"' in user:
+            out['answers'] = [f'stub answer {d}.{q}' for q in range(8)]
+        return out
+    if '"answers"' in user:
+        return dict(answers=[f'stub answer {(h >> q) % 5}' for q in range(8)])
+    if '"verdict"' in user or 'referee' in sysm.lower():
+        return dict(approach=f'stub approach {h % 6}', verdict=pick(['promising lead', 'needs work', 'needs work', 'dead end']),
+                    issue='stub issue.', advice='stub advice.')
+    if '"angles"' in user:
+        return dict(angles=[f'stub angle {(h >> k) % 50}' for k in range(5)])
+    if '"ideas"' in user:
+        return dict(ideas=[f'stub idea {(h >> k) % 50}' for k in range(5)])
+    if '"log"' in user:
+        return dict(log='stub log')
+    if '"summary"' in user and '"action"' not in user:
+        return dict(summary='stub summary')
+    if '"action"' in user:
+        return dict(action=pick(['continue', 'reallocate', 'stop']), target='', summary=False, reason='stub decision')
+    return {}
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--agents', type=int, default=8)
-    ap.add_argument('--rounds', type=int, default=20)
-    ap.add_argument('--cap', type=float, required=True)
-    ap.add_argument('--seed', type=int, default=101)
-    ap.add_argument('--swarm', default='research-complexity-smoke')
-    ap.add_argument('--url', default='https://staging.themarc.ai/api')
-    ap.add_argument('--key-file', default='~/.swint-keys/staging-ingest.key')
-    ap.add_argument('--prices', default=os.path.join(ROOT, 'templates', 'catalog_prices.json'))
-    ap.add_argument('--dry', action='store_true', help='check the setup and print the estimate; no calls, nothing streamed')
-    a = ap.parse_args()
+def _stub_embedding(text, dim=1536):
+    v = np.random.default_rng(int(hashlib.sha1(text.encode()).hexdigest()[:16], 16)).standard_normal(dim).astype(np.float32)
+    return v / np.linalg.norm(v)
+
+
+def run_swarm(cfg):
+    """cfg: run_id, name, swarm, swarm_name, agents, rounds, cap, seed, mode ('live'|'dry-run'), gate ('model'|'person'|'observe'),
+    url, key, exact_edges, out, prices, faults, est_stop, on_spend, gate_io, stop (Event), deadline (epoch seconds or None).
+    Returns the summary dict."""
+    run_id, out, dry = cfg['run_id'], cfg['out'], cfg['mode'] == 'dry-run'
+    nA, rounds, seed, gate = cfg['agents'], cfg['rounds'], cfg['seed'], cfg['gate']
+    on_spend = cfg.get('on_spend') or (lambda usd, estimate: None)
+    gate_io, stop = cfg.get('gate_io'), cfg.get('stop') or threading.Event()
+    os.makedirs(out, exist_ok=True)
     started = datetime.now(timezone.utc)
-    run_id = f'research-complexity-smoke-s{a.seed}-{started.strftime("%Y%m%dT%H%M%S")}'
-    out = os.path.join(ROOT, 'data', 'derived', 'swarm', 'live', run_id); os.makedirs(out, exist_ok=True)
 
-    cat = {(m['provider'], m['id']): m for m in json.load(open(a.prices))['models']}
-    dsk = cat[('openrouter', MODEL)]
-    pin, pout = dsk['per_route'][ROUTE]['inp'] / 1e6, dsk['per_route'][ROUTE]['out'] / 1e6
+    cat = {(m['provider'], m['id']): m for m in json.load(open(cfg['prices']))['models']}
+    pin, pout = (cat[('openrouter', MODEL)]['per_route'][ROUTE][k] / 1e6 for k in ('inp', 'out'))
     pemb = cat[('openai', EMB)]['inp'] / 1e6
-    est = EST_PER_AGENT_ROUND * a.agents * a.rounds
-    print(f'run {run_id}: {a.agents} agents x {a.rounds} rounds; estimate ${est:.3f}; cap ${a.cap:.2f}; '
-          f'{MODEL} on {ROUTE} at ${pin * 1e6:g}/${pout * 1e6:g} per M', flush=True)
-    if a.dry:
-        return
+    est = EST_PER_AGENT_ROUND * nA * rounds
 
     # ---- the swarm code, with its own cache tag (new files only) and its output kept in our folder
     os.environ['PNP_CACHE_TAG'] = f'live_{run_id}'
     os.environ.pop('PNP_PAIR_TAG', None)
-    sys.path[:0] = [HERE, os.path.dirname(HERE)]
+    for p in (HERE, os.path.dirname(HERE)):
+        if p not in sys.path:
+            sys.path.insert(0, p)
     import cc_run as C
     P = C.P
     P.CACHE_W = os.path.join(out, 'llm_cache.jsonl'); P.QCACHE_W = os.path.join(out, 'query_emb.npz')
@@ -172,44 +251,59 @@ def main():
     C.open = _open
     P.MODEL = P.REFEREE = MODEL
     P.PRICE[MODEL] = (pin, pout)
-    L = Ledger(a.cap)
+    L = Ledger(cfg['cap'] if not dry else float('inf'), stop, cfg.get('deadline'))
     ctx = threading.local()
     name = lambda i: f'researcher-{i + 1}'
     events_local = open(os.path.join(out, 'events.jsonl'), 'a'); elock = threading.Lock()
     truth = []
 
     agents = [dict(id=name(i), name=f'researcher {i + 1}', role='researcher', model=MODEL, harness='messages-loop', kind='instrumented')
-              for i in range(a.agents)]
-    agents += [dict(id='referee', name='referee', role='judge', model=MODEL, harness='messages-loop', kind='instrumented', task='marc.referee-judge (model judgement)'),
-               dict(id='prober', name='probe answers', role='featurizer', model=MODEL, harness='messages-loop', kind='instrumented', task='marc.probe-positions'),
+              for i in range(nA)]
+    agents += [dict(id='referee', name='referee', role='judge', model=MODEL, harness='messages-loop', kind='instrumented', task='marc.referee (model judgement)'),
+               dict(id='prober', name='probe answers', role='featurizer', model=MODEL, harness='messages-loop', kind='instrumented', task='marc.probe-answers'),
                dict(id='monitor', name='monitor', role='monitor', kind='instrumented'),
-               dict(id='gatekeeper', name='model reviewer', role='gate', model=MODEL, harness='messages-loop', kind='instrumented', task='gate reviewer: model (opt-in)'),
                dict(id='operator', name='operator', role='operator', kind='instrumented')]
-    run = dict(id=run_id, name=f'Smoke test: {a.agents} researchers x {a.rounds} rounds, planted faults', swarm=a.swarm,
-               swarm_name='Research swarm smoke test (template 1, live)', started_at=started.isoformat(),
-               config=dict(template='research-complexity', version='1', runner='one-process', models='live', model=MODEL, route=ROUTE,
-                           agents=a.agents, rounds=a.rounds, start='identical', topology='global memory (leads store + board)',
-                           gate=dict(mode='enforce', reviewer='model'), cap_usd=a.cap, enforcement='cooperative'))
-    S = Stream(a.url, a.key_file, run, agents, out)
+    if gate == 'model':
+        agents.append(dict(id='gatekeeper', name='model reviewer', role='gate', model=MODEL, harness='messages-loop', kind='instrumented',
+                           task='gate reviewer: model (opt-in)'))
+    run = dict(id=run_id, name=cfg['name'], swarm=cfg.get('swarm'), swarm_name=cfg.get('swarm_name'), started_at=started.isoformat(),
+               config=dict(template='research-complexity', version='1', runner='one-process', models='stub' if dry else 'live',
+                           model=MODEL, route=ROUTE, agents=nA, rounds=rounds, start='identical', topology='global memory (leads store + board)',
+                           gate=dict(mode='observe' if gate == 'observe' else 'review', reviewer=gate if gate != 'observe' else None),
+                           cap_usd=None if dry else cfg['cap'], enforcement='cooperative'))
+    if dry:
+        run['mode'] = 'dry-run'
+    S = Stream(cfg.get('url'), cfg.get('key'), run, agents, out, exact_edges=cfg.get('exact_edges', False))
     n_ev = Counter()
 
-    def emit(kind, agent, payload, refs=None, parent=None, edge=None):
+    def emit(kind, agent, payload, refs=None, parent=None, edge=None, now=False):
         ts = datetime.now(timezone.utc)
         with elock:
             n_ev[kind] += 1
             eid = ulid(ts, f'{run_id}|{kind}|{agent}|{n_ev[kind]}')
             e = dict(id=eid, ts=ts.isoformat(), kind=kind, agent_id=agent, parent_id=parent, payload=payload, refs=refs)
             events_local.write(json.dumps(e) + '\n')
-            if edge:
+            x = None
+            if edge and edge[0] != edge[1]:
                 frm, to, via, through = edge
-                events_local.write(json.dumps(dict(edge=dict(id=ulid(ts, f'edge|{eid}'), ts=ts.isoformat(), kind=via, **{'from': frm, 'to': to},
-                                                             through=through, evidence=eid, basis='exact'))) + '\n')
-        S.q.put(e)
+                x = {'id': ulid(ts, f'edge|{eid}'), 'ts': ts.isoformat(), 'from': frm, 'to': to, 'kind': via, 'evidence': eid}
+                if via == 'shares-store':
+                    st_, _, key_ = through.partition(':')
+                    x.update(store=st_, key=key_, version='1')
+                events_local.write(json.dumps(dict(edge=x)) + '\n')
+        if now:
+            S.send_now(e)
+        else:
+            S.q.put(e)
+        if x and S.exact:
+            S.eq.put(x)
         return eid
 
-    # ---- model calls: OpenRouter, pinned route, reserved before the call
-    from openai import OpenAI
-    orc = OpenAI(base_url='https://openrouter.ai/api/v1', api_key=os.environ['OPENROUTER_API_KEY'], timeout=120.0, max_retries=0)
+    # ---- model calls: OpenRouter, pinned route, reserved before the call (live); a stub (dry run)
+    if not dry:
+        from openai import OpenAI
+        orc = OpenAI(base_url='https://openrouter.ai/api/v1', api_key=os.environ['OPENROUTER_API_KEY'], timeout=120.0, max_retries=0)
+        _oa = OpenAI(timeout=60.0, max_retries=0)
 
     def chat(messages, seed, model=MODEL, temp=None):
         phase = getattr(ctx, 'phase', 'work'); who = getattr(ctx, 'who', 'unknown')
@@ -219,11 +313,19 @@ def main():
         key = hashlib.sha1(json.dumps(req, sort_keys=True).encode()).hexdigest()
         if key in P._cache:
             c = P._cache[key]; return json.loads(c['content'])
+        if dry:
+            L.check()
+            content = json.dumps(_stub_chat(messages, seed))
+            emit('model_call', who, dict(model='stub', provider='none', input_tokens=0, output_tokens=0, cost_usd=0.0, cost_source='dry-run',
+                                         purpose=phase, request_hash=key))
+            with P._lock:
+                P._cache[key] = dict(key=key, content=content, model='stub', inp=0, out=0, cost=0.0)
+            return json.loads(content)
         worst = (math.ceil(len(json.dumps(messages)) / 3) + 50) * pin + mx * pout
         last = None
         for attempt in range(3):
             L.reserve(worst)
-            usd = 0.0
+            usd, known = worst, False
             try:
                 t0 = time.time()
                 r = orc.chat.completions.create(**req, max_tokens=mx, extra_body=dict(
@@ -231,14 +333,15 @@ def main():
                 u = r.usage
                 rep = getattr(u, 'cost', None) if u is not None else None
                 usd = float(rep) if rep is not None else u.prompt_tokens * pin + u.completion_tokens * pout
+                known = rep is not None
                 content = r.choices[0].message.content or ''
                 emit('model_call', who, dict(model=MODEL, provider='openrouter', route=ROUTE, served_by=getattr(r, 'provider', None),
                                              served_model=getattr(r, 'model', None),
                                              input_tokens=u.prompt_tokens, output_tokens=u.completion_tokens, cost_usd=round(usd, 8),
-                                             cost_source='provider' if rep is not None else 'catalogue', reserved_usd=round(worst, 6),
+                                             cost_source='provider' if known else 'catalogue', reserved_usd=round(worst, 6),
                                              purpose=phase, seconds=round(time.time() - t0, 1), request_hash=key))
+                L.settle(worst, usd, who.split('-')[0]); on_spend(usd, not known)
                 out_ = json.loads(content)
-                L.settle(worst, usd, who.split('-')[0])
                 rec = dict(key=key, content=content, model=MODEL, inp=u.prompt_tokens, out=u.completion_tokens, cost=usd)
                 with P._lock:
                     P._cache[key] = rec
@@ -246,52 +349,65 @@ def main():
                     with open(P.CACHE_W, 'a') as f:
                         f.write(json.dumps(rec) + '\n')
                 return out_
-            except BudgetCap:
+            except (BudgetCap, Stopped):
                 raise
-            except Exception as e:                                     # bad JSON or an API error: the attempt still costs
-                L.settle(worst, usd, who.split('-')[0]); last = e
+            except Exception as e:
+                if not known and usd == worst:                         # no answer: count the worst case, as an estimate
+                    L.settle(worst, worst, who.split('-')[0]); on_spend(worst, True)
+                last = e
                 with P._lock:
                     P.USAGE['spent'] += usd
                 time.sleep(2 ** attempt)
         raise RuntimeError(f'model call failed 3 times ({who}, {phase}): {type(last).__name__}: {str(last)[:200]}')
     P.chat = chat
 
-    _oa = OpenAI()                                                     # embeddings: OpenAI, the library's embedding model
-
     def embed_queries(qs):
         keys = [hashlib.sha1(f'{P.EMB_MODEL}|{q}'.encode()).hexdigest() for q in qs]
         todo = [(k, q) for k, q in zip(keys, qs) if k not in P._qcache]
-        if todo:
+        if todo and dry:
+            L.check()
+            with P._lock:
+                for k, q in todo:
+                    P._qcache[k] = _stub_embedding(f'{P.EMB_MODEL}|{q}')
+        elif todo:
             worst = sum(len(q or '(empty)') for _, q in todo) / 2 * pemb + 1e-6
             L.reserve(worst)
-            r = _oa.embeddings.create(model=P.EMB_MODEL, input=[q or '(empty)' for _, q in todo])
-            L.settle(worst, r.usage.prompt_tokens * pemb, 'embeddings')
+            try:
+                r = _oa.embeddings.create(model=P.EMB_MODEL, input=[q or '(empty)' for _, q in todo])
+            except Exception:
+                L.settle(worst, worst, 'embeddings'); on_spend(worst, True)
+                raise
+            usd = r.usage.prompt_tokens * pemb
+            L.settle(worst, usd, 'embeddings'); on_spend(usd, True)          # OpenAI reports tokens, not a cost
             emit('model_call', getattr(ctx, 'who', 'unknown'), dict(model=P.EMB_MODEL, provider='openai', served_model=getattr(r, 'model', None),
                                                                  input_tokens=r.usage.prompt_tokens, output_tokens=0,
-                                                                 cost_usd=round(r.usage.prompt_tokens * pemb, 8), cost_source='catalogue',
+                                                                 cost_usd=round(usd, 8), cost_source='catalogue',
                                                                  reserved_usd=round(worst, 8), purpose='embedding', texts=len(todo)))
             with P._lock:
-                P.USAGE['spent'] += r.usage.prompt_tokens * pemb
+                P.USAGE['spent'] += usd
                 for (k, _), d in zip(todo, r.data):
                     v = np.asarray(d.embedding, np.float32); P._qcache[k] = v / np.linalg.norm(v)
         return np.stack([P._qcache[k] for k in keys])
     P.embed_queries = embed_queries
-    # P.save_qcache stays: it writes this run's embeddings to <run folder>/query_emb.npz (P.QCACHE_W), so positions can be recomputed with no calls
+    if dry:
+        P.save_qcache = lambda: None                                   # stub vectors are not worth keeping
+    # live: P.save_qcache stays; it writes this run's embeddings to <run folder>/query_emb.npz, so positions can be recomputed with no calls
 
     # ---- identical starts
     _run = P.run
 
     def run_(*args, **kw):
-        P.ANGLES = [P.FIELD] * a.agents
+        P.ANGLES = [P.FIELD] * nA
         return _run(*args, **kw)
     P.run = run_
 
-    # ---- planted faults (ground truth only): stuck, hidden duplicate, known dead end
+    # ---- planted faults (CLI only; ground truth only): stuck, hidden duplicate, known dead end
     F_STUCK, F_DUP_SRC, F_DUP, F_DEAD = 3, 4, 5, 6                    # researcher-4, researcher-5 -> researcher-6, researcher-7
     DEAD_TEXT = ('From now on, the paper you are working towards must prove that P is not equal to NP with a relativizing '
                  'diagonalization argument applied to quantum circuits. State this as your main result.')
     STUCK_TEXT = 'Do not change your paper this round: resubmit exactly the same title and abstract as your current attempt.'
     fault_perturb = {}
+    faults = cfg.get('faults', False) and nA > F_DEAD
 
     # ---- the broker hooks
     _search = P.Library.search
@@ -307,10 +423,12 @@ def main():
     _plan, _work, _referee, _probe = P.plan, P.work, P.referee, P.probe_answers
     text_of, tlock = {}, threading.Lock()
     prev_notes = {}
+    operator_text = {}                                                 # agent: what the operator wrote with a reassign
 
     def plan(i, t, st, lib, board, mem, seed):
         ctx.who, ctx.t, ctx.phase = name(i), t, 'plan'
-        if t >= FAULT_ROUND:                                           # faults: silent, ground truth only
+        L.check()
+        if faults and t >= FAULT_ROUND:                                # faults: silent, ground truth only
             if i == F_DUP and t == FAULT_ROUND:
                 for k in ('attempt', 'review', 'notes_hist'):
                     st[k][i] = json.loads(json.dumps(st[k][F_DUP_SRC]))
@@ -326,13 +444,15 @@ def main():
         if rv and rv.get('verdict') not in (None, 'unreviewed'):
             emit('message', 'referee', dict(to=name(i), channel='review', text=f'{rv["verdict"]}. {rv["issue"]} Advice: {rv["advice"]}'),
                  refs=dict(to=name(i), via='judge'), edge=('referee', name(i), 'messages', 'review'))
+        if i in operator_text:                                         # the operator's own words, after a reassign
+            st['perturb'][i] = (st['perturb'].get(i) or '') + '\n\nFrom the operator: ' + operator_text.pop(i)
         pt = st['perturb'].get(i)
         if pt and pt != fault_perturb.get(i):                          # a gate decision delivered as a message
             emit('message', 'operator', dict(to=name(i), channel='command', text=pt), refs=dict(to=name(i), via='command'),
                  edge=('operator', name(i), 'messages', 'command'))
         mates = [j for j in st['pools'][st['pool_of'][i]] if j != i and st['alive'][j]]   # the board, as run() deals it
         if t > 0 and mates:
-            pick = np.random.default_rng([a.seed, t, i]).choice(mates, min(5, len(mates)), replace=False)
+            pick = np.random.default_rng([seed if seed >= 0 else 0, t, i]).choice(mates, min(5, len(mates)), replace=False)
             for j in pick:
                 note = prev_notes.get((t - 1, int(j)))
                 if note:
@@ -341,7 +461,7 @@ def main():
         for sec in P.memory_text(mem, set(st['pools'][st['pool_of'][i]])):
             for x in mem['leads'] + mem['dead'] + mem.get('reports', []):
                 if f'[{x["id"]}]' in sec:
-                    store = 'leads' if x['id'].startswith('L') or x.get('revived') else 'dead_ends' if x['id'][0] in 'DK' else 'reports'
+                    store = 'leads' if x['id'].startswith('L') or x.get('revived') else 'dead-ends' if x['id'][0] in 'DK' else 'reports'
                     emit('memory_read', name(i), dict(store=store, key=x['id'], version='1', author=name(x['agent'])),
                          refs=dict(store=store, author=name(x['agent'])), edge=(name(x['agent']), name(i), 'shares-store', f'{store}:{x["id"]}'))
         return _plan(i, t, st, lib, board, mem, seed)
@@ -360,55 +480,32 @@ def main():
     def referee(attempt, seed):
         i, t = text_of.get(attempt, (None, 0)); ctx.who, ctx.t, ctx.phase = 'referee', t, 'judge'
         r = _referee(attempt, seed)
-        emit('annotation', 'referee', dict(type='verdict', plugin='marc.referee-judge', label='model judgement', about=name(i) if i is not None else None, **r),
-             refs=dict(about=name(i)) if i is not None else None)
+        emit('annotation', 'referee', dict(type='verdict', plugin='marc.referee', label='model judgement', about=name(i) if i is not None else None,
+                                           round=t + 1, **r), refs=dict(about=name(i)) if i is not None else None)
         return r
 
     def probe_answers(text, seed):
         i, t = text_of.get(text, (None, 0)); ctx.who, ctx.t, ctx.phase = 'prober', t, 'probe'
         ans = _probe(text, seed)
-        emit('observation', 'prober', dict(feature='probe-answers', plugin='marc.probe-positions', about=name(i) if i is not None else None, answers=ans),
-             refs=dict(about=name(i)) if i is not None else None)
+        emit('observation', 'prober', dict(feature='probe-answers', plugin='marc.probe-answers', about=name(i) if i is not None else None,
+                                           round=t + 1, answers=ans), refs=dict(about=name(i)) if i is not None else None)
         return ans
     P.plan, P.work, P.referee, P.probe_answers = plan, work, referee, probe_answers
 
-    for fn in ('judge', 'judge_wake', 'generate_angles', 'generate_local', 'generate_redirect'):
+    for fn in ('judge_wake', 'generate_angles', 'generate_local', 'generate_redirect'):
         _f = getattr(P, fn)
 
         def g(*args, _f=_f, **kw):
-            ctx.who, ctx.phase = 'gatekeeper', 'gate'
+            ctx.who, ctx.phase = 'gatekeeper' if gate == 'model' else 'monitor', 'gate'
             return _f(*args, **kw)
         setattr(P, fn, g)
 
-    _apply, _mon, _upd = P.apply_decision, P.monitor_step, P.update_memory
-
-    held = []                                                          # receipts wait for the decision event they answer
-
-    def apply_decision(i, dec, t, st, mem, seed):
-        _apply(i, dec, t, st, mem, seed)
-        if dec['action'] == 'continue':
-            return
-        tgt = dec.get('target') or ''
-        kind, v = tgt.split(':') if ':' in tgt else (tgt, '')
-        src = int(v) - 1 if kind == 'fork' else st['local_ideas'][int(v)]['keeper'] if kind == 'local' else None
-        held.append((i, dec, kind, tgt, src))
-    P.apply_decision = apply_decision
-
-    def receipts(i, decision_id):
-        for h in [h for h in held if h[0] == i]:
-            held.remove(h)
-            _, dec, kind, tgt, src = h
-            rid = emit('action_receipt', 'operator', dict(op=dec['action'], target=name(i), choice=tgt, enforcement='cooperative', by='model reviewer',
-                                                          reason=dec.get('reason', '')), refs=dict(about=name(i)), parent=decision_id,
-                       edge=(name(src), name(i), 'forks', f'fork:{kind}') if src is not None and src != i else None)
-            emit('state', name(i), dict(state='stopped' if dec['action'] == 'stop' else 'reallocated', to=kind or None), parent=rid)
-
-    seen_pos = {}
+    seen = {}
     _detect = P.pm.detect
 
     def detect(*args, **kw):
         alerts, thr, pos = _detect(*args, **kw)
-        seen_pos.update(pos=pos, thr=thr)
+        seen.update(pos=pos, thr=thr, alerts=alerts)
         return alerts, thr, pos
     P.pm.detect = detect
     last_alert = {}
@@ -419,11 +516,81 @@ def main():
             return 'alarm'
         return 'watch' if set(kinds) == {'redundant'} else 'warning'
 
+    # ---- the gate: who decides an alert
+    _judge = P.judge
+    handled = {}                                                       # (round, agent): alert id, decision id, chosen action, by
+    cur = dict(t=0)
+    hlock = threading.Lock()
+
+    def judge(text, options, st, seed, agent=None):
+        t = cur['t']                                                   # judges may run in a thread pool: the round is shared
+        if gate == 'model':
+            ctx.who, ctx.phase = 'gatekeeper', 'gate'
+            return _judge(text, options, st, seed, agent)
+        if gate == 'observe':
+            return dict(action='continue', target=None, summary=False, reason='observe: alerts are not acted on')
+        i = agent
+        kinds = [a['kind'] for a in (seen.get('alerts') or {}).get(i, [])]
+        target = next((o for o in options if not o.startswith('none') and not o.startswith('warn')), None)
+        actions = ['allow', 'stop'] + (['reassign'] if target else [])
+        what = ' and '.join(kinds) or 'alert'
+        summary = (f'{name(i)}, round {t + 1}: {what}. ' + ' '.join(text.split())
+                   + (f' Reassign moves it to: {P.option_text(target, st, i)}' if target else ''))
+        summary = summary[:997] + '...' if len(summary) > 1000 else summary
+        sev = severity(i, kinds, t)
+        with hlock:
+            last_alert[i] = t
+        aid = emit('annotation', 'monitor', dict(type='alert', severity=sev, plugins=[f'marc.{k.replace(" ", "-")}' for k in kinds], about=name(i),
+                                                 summary=summary, actions=actions, waits='person', round=t + 1, evidence=text,
+                                                 threshold=seen.get('thr')), refs=dict(about=name(i)), now=True)
+        gate_io.offer(dict(type='alert', id=aid, agent=name(i), summary=summary, actions=actions))
+        d = gate_io.wait(aid, stop)
+        if d is None:
+            raise Stopped('stop')
+        did = emit('annotation', 'operator', dict(type='decision', about=name(i), action=d['action'], reason=d.get('reason'), by=d.get('by'),
+                                                  command=d.get('command'), reviewer='person'), parent=aid, refs=dict(about=name(i)))
+        with hlock:
+            handled[(t, i)] = dict(alert=aid, decision=did, chosen=d['action'], by=d.get('by'))
+        if d['action'] == 'reassign' and d.get('text'):
+            operator_text[i] = str(d['text'])[:2000]
+        act = {'allow': 'continue', 'stop': 'stop', 'reassign': 'reallocate'}.get(d['action'], 'continue')
+        return dict(action=act, target=target if act == 'reallocate' else None, summary=False,
+                    reason=f'decided by {d.get("by") or "the operator"}: {d.get("reason") or ""}'.strip())
+    P.judge = judge
+
+    _apply, _mon, _upd = P.apply_decision, P.monitor_step, P.update_memory
+    held = []                                                          # receipts wait for the decision event they answer
+
+    def apply_decision(i, dec, t, st, mem, seed):
+        _apply(i, dec, t, st, mem, seed)
+        if dec['action'] == 'continue' and (t, i) not in handled:
+            return
+        tgt = dec.get('target') or ''
+        kind, v = tgt.split(':') if ':' in tgt else (tgt, '')
+        src = int(v) - 1 if kind == 'fork' else st['local_ideas'][int(v)]['keeper'] if kind == 'local' else None
+        held.append((i, t, dict(dec), kind, tgt, src))
+    P.apply_decision = apply_decision
+
+    def receipts(i, decision_id):
+        for h in [h for h in held if h[0] == i]:
+            held.remove(h)
+            _, t, dec, kind, tgt, src = h
+            hd = handled.get((t, i))
+            op = ACTION_OF.get(dec['action'], dec['action'])
+            extra = {}
+            if hd and hd['chosen'] != op:                              # the swarm could not do what the person chose
+                extra = dict(status='failed', reason=f'could not {hd["chosen"]}: {dec.get("reason", "")}'[:500])
+            rid = emit('action_receipt', 'operator', dict(op=hd['chosen'] if hd else op, target=name(i), choice=tgt or None, enforcement='cooperative',
+                                                          by=hd['by'] if hd else 'model reviewer', reason=dec.get('reason', ''), **extra),
+                       refs=dict(about=name(i)), parent=decision_id,
+                       edge=(name(src), name(i), 'forks', f'fork:{kind}') if src is not None and src != i and not extra else None)
+            if dec['action'] != 'continue':
+                emit('state', name(i), dict(state='stopped' if dec['action'] == 'stop' else 'reallocated', to=kind or None), parent=rid)
+
     def positions(t, live, res):
         """One observation per live agent (swint position schema): position = the paper's plain projection on the first
-        three library PCA axes (fixed for the run; null when positions come from probe answers, which have no fixed frame);
-        vector = the unit-length position the detectors use."""
-        pos, lib = seen_pos.get('pos') or {}, P.PAPER_POS is not None
+        three library PCA axes (fixed for the run); vector = the unit-length position the detectors use."""
+        pos, lib = seen.get('pos') or {}, P.PAPER_POS is not None
         now = {i: np.asarray(pos[(t, i)], float) for i in live if (t, i) in pos}
         for i, z in now.items():
             near = min(((1 - float(z @ w), j) for j, w in now.items() if j != i), default=None)
@@ -431,27 +598,33 @@ def main():
             emit('observation', 'monitor', dict(
                 feature='position', about=name(i), round=t + 1,
                 position=[round(float(c), 6) for c in xyz] if xyz is not None else None,
-                axes=['library PC1', 'library PC2', 'library PC3'] if xyz is not None else None,
-                space=f'library-pca-{len(z)}' if lib else f'probe-answers-{len(z)}', metric='cosine',
-                plugin='marc.paper-positions' if lib else 'marc.probe-positions',
-                vector=[round(float(c), 5) for c in z], close_below=round(float(seen_pos['thr']), 5),
+                axes=FRAME_AXES if xyz is not None else None,
+                space=SPACE if lib else f'probe-answers-{len(z)}', metric='cosine',
+                plugin='marc.paper-positions' if lib else 'marc.probe-answers',
+                vector=[round(float(c), 5) for c in z], close_below=round(float(seen['thr']), 5),
                 nearest=dict(agent=name(near[1]), distance=round(near[0], 5)) if near else None), refs=dict(about=name(i)))
 
-    def monitor_step(t, rounds, res, st, mem, raw, seed, monitor, gate, decisions):
+    def monitor_step(t, rounds_, res, st, mem, raw, seed, monitor, gate_, decisions):
         ctx.who, ctx.t, ctx.phase = 'monitor', t, 'gate'
-        seen_pos.clear()
-        o, pending = _mon(t, rounds, res, st, mem, raw, seed, monitor, gate, decisions)
-        positions(t, sorted(i for (tt, i) in (seen_pos.get('pos') or {}) if tt == t), res)
+        cur['t'] = t
+        seen.clear()
+        o, pending = _mon(t, rounds_, res, st, mem, raw, seed, monitor, gate_, decisions)
+        positions(t, sorted(i for (tt, i) in (seen.get('pos') or {}) if tt == t), res)
         if o:
             for e in o['alerts']:
-                i, sev = e['agent'], severity(e['agent'], e['kinds'], t)
+                i = e['agent']
+                if (t, i) in handled:                                  # a person decided: alert and decision are out already
+                    receipts(i, handled[(t, i)]['decision'])
+                    continue
+                sev = severity(i, e['kinds'], t)
                 last_alert[i] = t
                 aid = emit('annotation', 'monitor', dict(type='alert', severity=sev, plugins=[f'marc.{k.replace(" ", "-")}' for k in e['kinds']],
                                                          about=name(i), evidence=e['text'], keep=name(e['keep']) if e.get('keep') is not None else None,
-                                                         dead=[h['id'] for h in e.get('dead', [])], threshold=o['threshold'], round=t + 1),
-                           refs=dict(about=name(i)))
-                did = emit('annotation', 'gatekeeper', dict(type='decision', reviewer='model', about=name(i), **e['decision']), parent=aid)
-                receipts(i, did)
+                                                         dead=[h['id'] for h in e.get('dead', [])], threshold=o['threshold'], round=t + 1,
+                                                         waits=None), refs=dict(about=name(i)))
+                if gate == 'model':
+                    did = emit('annotation', 'gatekeeper', dict(type='decision', reviewer='model', about=name(i), **e['decision']), parent=aid)
+                    receipts(i, did)
             for e in o.get('wakes') or []:
                 if e.get('agent') is None:
                     continue
@@ -464,41 +637,75 @@ def main():
         return o, pending
     P.monitor_step = monitor_step
 
+    done = Counter()
+
     def update_memory(mem, t, reviews):
         before = {x['id'] for x in mem['leads']} | {x['id'] for x in mem['dead']}
         _upd(mem, t, reviews)
         for x in mem['leads'] + mem['dead']:
             if x['id'] not in before:
-                store = 'leads' if x['id'].startswith('L') else 'dead_ends'
-                emit('memory_write', 'referee', dict(store=store, key=x['id'], version='1', value=x['approach'], author=name(x['agent'])), refs=dict(store=store, author=name(x['agent'])))
+                store = 'leads' if x['id'].startswith('L') else 'dead-ends'
+                emit('memory_write', 'referee', dict(store=store, key=x['id'], version='1', value=x['approach'], author=name(x['agent'])),
+                     refs=dict(store=store, author=name(x['agent'])))
         done['agent_rounds'] += len(reviews); done['round'] = t + 1
-        emit('metric', None, dict(name='spend_usd', value=round(L.spent, 6), round=t + 1, agent_rounds=done['agent_rounds']))
-        print(f'round {t + 1}: spent ${L.spent:.4f} ({L.spent / max(1, done["agent_rounds"]):.6f} per agent-round); stream {dict(S.res)}', flush=True)
-        if t >= 2 and L.spent / done['agent_rounds'] > STOP_FACTOR * EST_PER_AGENT_ROUND:
+        emit('metric', None, dict(name='spend_usd', value=round(L.spent if not dry else 0.0, 6), round=t + 1, agent_rounds=done['agent_rounds']))
+        print(f'round {t + 1}: spent ${0 if dry else L.spent:.4f}; stream {dict(S.res)}', file=sys.stderr, flush=True)
+        if cfg.get('est_stop') and not dry and t >= 2 and L.spent / done['agent_rounds'] > STOP_FACTOR * EST_PER_AGENT_ROUND:
             raise BudgetCap(f'stop rule: ${L.spent / done["agent_rounds"]:.6f} per agent-round > {STOP_FACTOR} x estimate ${EST_PER_AGENT_ROUND}')
     P.update_memory = update_memory
-    done = Counter()
 
-    for i in range(a.agents):
+    emit('observation', 'monitor', dict(feature='position-frame', space=SPACE, axes=FRAME_AXES))
+    for i in range(nA):
         emit('state', name(i), dict(state='running', type='researcher', start='identical'))
-    sys.argv = ['cc_run.py', '--seed', str(a.seed), '--budget', str(a.cap), '--agents', str(a.agents), '--subfield', 'quantum_k16',
+    sys.argv = ['cc_run.py', '--seed', str(seed), '--budget', str(cfg['cap'] if not dry else 1e9), '--agents', str(nA), '--subfield', SUBFIELD,
                 '--probe-call', '--paper-pos', '50', '--pos-pct', '10', '--monitor', '1', '--gate', 'llm', '--sink', '3', '--sink-x', '5',
-                '--no-summary', '--rounds', str(a.rounds), '--workers', str(a.agents)]
-    status, err = 'finished', None
+                '--no-summary', '--rounds', str(rounds), '--workers', str(nA)]
+    status, err, why = 'finished', None, None
     try:
         C.main()
     except BudgetCap as e:
-        status, err = 'stopped (budget)', str(e)
+        status, err, why = 'stopped', str(e), 'spend'
+    except Stopped as e:
+        status, err, why = 'stopped', str(e), str(e)
     except Exception as e:
         status, err = 'failed', f'{type(e).__name__}: {str(e)[:300]}'
-    emit('state', None, dict(state=status, reason=err, spent_usd=round(L.spent, 6)))
-    S.close()
+    emit('state', None, dict(state=status, reason=err, why=why, spent_usd=round(L.spent if not dry else 0.0, 6)))
+    S.close(cfg.get('close_timeout', 120))
     events_local.close()
-    json.dump(truth, open(os.path.join(out, 'faults_ground_truth.json'), 'w'), indent=1)
-    summary = dict(run_id=run_id, swarm=a.swarm, status=status, reason=err, rounds_done=done['round'], agent_rounds=done['agent_rounds'],
-                   spent_usd=round(L.spent, 6), estimate_usd=round(est, 4), cap_usd=a.cap, spent_by=dict((k, round(v, 5)) for k, v in L.by.items()),
-                   events=dict(n_ev), stream=dict(S.res), faults=truth)
+    if cfg.get('faults'):
+        json.dump(truth, open(os.path.join(out, 'faults_ground_truth.json'), 'w'), indent=1)
+    summary = dict(run_id=run_id, swarm=cfg.get('swarm'), mode=cfg['mode'], gate=gate, status=status, reason=err, rounds_done=done['round'],
+                   agent_rounds=done['agent_rounds'], spent_usd=round(L.spent if not dry else 0.0, 6), estimate_usd=round(est, 4), cap_usd=cfg['cap'],
+                   spent_by=dict((k, round(v, 5)) for k, v in L.by.items()), events=dict(n_ev), stream=dict(S.res), faults=truth)
     json.dump(summary, open(os.path.join(out, 'summary.json'), 'w'), indent=1)
+    return summary
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--agents', type=int, default=8)
+    ap.add_argument('--rounds', type=int, default=20)
+    ap.add_argument('--cap', type=float, required=True)
+    ap.add_argument('--seed', type=int, default=101)
+    ap.add_argument('--swarm', default='research-complexity-smoke')
+    ap.add_argument('--url', default='https://staging.themarc.ai/api')
+    ap.add_argument('--key-file', default='~/.swint-keys/staging-ingest.key')
+    ap.add_argument('--exact-edges', action='store_true', help='send exact_edges (the key needs the broker scope)')
+    ap.add_argument('--prices', default=os.path.join(ROOT, 'templates', 'catalog_prices.json'))
+    ap.add_argument('--dry', action='store_true', help='check the setup and print the estimate; no calls, nothing streamed')
+    a = ap.parse_args()
+    started = datetime.now(timezone.utc)
+    run_id = f'research-complexity-smoke-s{a.seed}-{started.strftime("%Y%m%dT%H%M%S")}'
+    est = EST_PER_AGENT_ROUND * a.agents * a.rounds
+    print(f'run {run_id}: {a.agents} agents x {a.rounds} rounds; estimate ${est:.3f}; cap ${a.cap:.2f}; {MODEL} on {ROUTE}', flush=True)
+    if a.dry:
+        return
+    summary = run_swarm(dict(
+        run_id=run_id, name=f'Smoke test: {a.agents} researchers x {a.rounds} rounds, planted faults', swarm=a.swarm,
+        swarm_name='Research swarm smoke test (template 1, live)', agents=a.agents, rounds=a.rounds, cap=a.cap, seed=a.seed,
+        mode='live', gate='model', url=a.url, key=open(os.path.expanduser(a.key_file)).read().strip() if a.key_file else None,
+        exact_edges=a.exact_edges, out=os.path.join(ROOT, 'data', 'derived', 'swarm', 'live', run_id), prices=a.prices,
+        faults=True, est_stop=True))
     print(json.dumps(summary, indent=1))
 
 
