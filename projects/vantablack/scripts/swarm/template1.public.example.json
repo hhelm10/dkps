@@ -3,10 +3,13 @@
  "id": "research-survey",
  "version": "1",
  "name": "Research swarm: literature survey",
- "about": "Identical researchers survey one public topic from a library of papers, in rounds. A model referee judges every draft and tells its author; promising leads and dead ends go to shared stores everyone reads. Detectors place each draft on a map of the library and flag agents stuck on a known dead end, not moving, or duplicating another agent; a model reviewer decides what to do, within the commands the operator allows.",
+ "about": "Identical researchers survey one public topic from a library of papers, in rounds. A model referee judges every draft and tells its author; promising leads and dead ends go to shared stores everyone reads. Detectors place each draft on a map of the library and flag agents stuck on a known dead end, not moving, or duplicating another agent; a person reviews what to do (a model reviewer is an opt-in field), within the commands the operator allows.",
  "fields": {
   "type": "object",
-  "required": ["topic", "cutoff"],
+  "required": [
+   "topic",
+   "cutoff"
+  ],
   "additionalProperties": false,
   "properties": {
    "topic": {
@@ -23,7 +26,7 @@
   }
  },
  "swarm": {
-  "about": "Template 1 of the research swarms: 8 identical researchers, 20 rounds, global memory, a model referee and a model reviewer.",
+  "about": "Template 1 of the research swarms: 8 identical researchers, 20 rounds, global memory, a model referee and a person reviewing.",
   "types": [
    {
     "id": "researcher",
@@ -42,15 +45,31 @@
     },
     "harness": "messages-loop",
     "prompt": "You are one of several researchers writing a survey of: {{topic}}. Each round, plan, search the library, read what you need, and submit your current best draft as a title and an abstract, with a short note for the other researchers. Use the referee's verdict on your last draft, the shared leads and the known dead ends.",
-    "tools": ["library.search", "library.read"],
+    "tools": [
+     "library.search",
+     "library.read"
+    ],
     "output": {
      "type": "object",
-     "required": ["title", "abstract", "note"],
+     "required": [
+      "title",
+      "abstract",
+      "note"
+     ],
      "additionalProperties": false,
      "properties": {
-      "title": {"type": "string", "maxLength": 300},
-      "abstract": {"type": "string", "maxLength": 4000},
-      "note": {"type": "string", "maxLength": 1000}
+      "title": {
+       "type": "string",
+       "maxLength": 300
+      },
+      "abstract": {
+       "type": "string",
+       "maxLength": 4000
+      },
+      "note": {
+       "type": "string",
+       "maxLength": 1000
+      }
      }
     },
     "grants": {
@@ -61,7 +80,12 @@
      "leads": "r",
      "dead-ends": "r"
     },
-    "operator": ["stop", "pause", "message", "reassign"]
+    "operator": [
+     "stop",
+     "pause",
+     "message",
+     "reassign"
+    ]
    }
   ],
   "sources": [
@@ -71,8 +95,12 @@
     "kind": "corpus",
     "ref": {
      "dataset": "example-papers",
-     "query": {"$field": "topic"},
-     "before": {"$field": "cutoff"},
+     "query": {
+      "$field": "topic"
+     },
+     "before": {
+      "$field": "cutoff"
+     },
      "embedding_provider": "openai",
      "embedding_model": "text-embedding-3-small"
     },
@@ -80,9 +108,21 @@
    }
   ],
   "stores": [
-   {"id": "board", "name": "Notes board", "about": "Each researcher's note from its last turn; a researcher sees five other notes, drawn at random each round."},
-   {"id": "leads", "name": "Promising leads", "about": "Approaches the referee judged promising, with who found them."},
-   {"id": "dead-ends", "name": "Known dead ends", "about": "Approaches the referee judged dead ends, and confirmed sinks."}
+   {
+    "id": "board",
+    "name": "Notes board",
+    "about": "Each researcher's note from its last turn; a researcher sees five other notes, drawn at random each round."
+   },
+   {
+    "id": "leads",
+    "name": "Promising leads",
+    "about": "Approaches the referee judged promising, with who found them."
+   },
+   {
+    "id": "dead-ends",
+    "name": "Known dead ends",
+    "about": "Approaches the referee judged dead ends, and confirmed sinks."
+   }
   ],
   "topology": {
    "preset": "all"
@@ -98,15 +138,7 @@
   },
   "gate": {
    "mode": "review",
-   "reviewer": {
-    "model": {
-     "provider": "openrouter",
-     "id": "deepseek/deepseek-v4.1-flash",
-     "connection": "openrouter",
-     "route": "wafer/us",
-     "settings": {"temperature": 0, "max_output_tokens": 800}
-    }
-   }
+   "reviewer": "person"
   },
   "runner": {
    "kind": "none"
@@ -115,19 +147,36 @@
    {
     "kind": "judge",
     "id": "referee",
-    "plugin": "marc.referee",
+    "plugin": "example.referee",
     "version": "1",
-    "inputs": {"events": ["output"], "sources": ["library"], "content": true},
-    "tick": {"every": "round"},
+    "inputs": {
+     "events": [
+      "output"
+     ],
+     "sources": [
+      "library"
+     ],
+     "content": true
+    },
+    "tick": {
+     "every": "round"
+    },
     "model": {
      "provider": "openrouter",
      "id": "deepseek/deepseek-v4.1-flash",
      "connection": "openrouter",
      "route": "wafer/us",
-     "settings": {"temperature": 0, "max_output_tokens": 600}
+     "settings": {
+      "temperature": 0,
+      "max_output_tokens": 600
+     }
     },
     "settings": {
-     "verdicts": ["promising lead", "needs work", "dead end"],
+     "verdicts": [
+      "promising lead",
+      "needs work",
+      "dead end"
+     ],
      "writes_leads_to": "leads",
      "writes_dead_ends_to": "dead-ends"
     },
@@ -136,10 +185,20 @@
    {
     "kind": "featurizer",
     "id": "positions",
-    "plugin": "marc.paper-positions",
+    "plugin": "example.paper-positions",
     "version": "1",
-    "inputs": {"events": ["output"], "sources": ["library"], "content": true},
-    "tick": {"every": "round"},
+    "inputs": {
+     "events": [
+      "output"
+     ],
+     "sources": [
+      "library"
+     ],
+     "content": true
+    },
+    "tick": {
+     "every": "round"
+    },
     "model": {
      "provider": "openai",
      "id": "text-embedding-3-small",
@@ -154,16 +213,26 @@
    {
     "kind": "featurizer",
     "id": "probe-answers",
-    "plugin": "marc.probe-answers",
+    "plugin": "example.probe-answers",
     "version": "1",
-    "inputs": {"events": ["output"], "content": true},
-    "tick": {"every": "round"},
+    "inputs": {
+     "events": [
+      "output"
+     ],
+     "content": true
+    },
+    "tick": {
+     "every": "round"
+    },
     "model": {
      "provider": "openrouter",
      "id": "deepseek/deepseek-v4.1-flash",
      "connection": "openrouter",
      "route": "wafer/us",
-     "settings": {"temperature": 0, "max_output_tokens": 1200}
+     "settings": {
+      "temperature": 0,
+      "max_output_tokens": 1200
+     }
     },
     "settings": {
      "probe_set": "p2"
@@ -172,33 +241,71 @@
    {
     "kind": "detector",
     "id": "dead-end",
-    "plugin": "marc.dead-end",
+    "plugin": "example.dead-end",
     "version": "1",
-    "inputs": {"events": ["memory_write"], "plugins": ["referee", "positions"], "content": false},
-    "tick": {"every": "round"},
+    "inputs": {
+     "events": [
+      "memory_write"
+     ],
+     "plugins": [
+      "referee",
+      "positions"
+     ],
+     "content": false
+    },
+    "tick": {
+     "every": "round"
+    },
     "holds": "next-turn",
-    "recommends": ["reassign", "stop"]
+    "recommends": [
+     "reassign",
+     "stop"
+    ]
    },
    {
     "kind": "detector",
     "id": "sink",
-    "plugin": "marc.sink",
+    "plugin": "example.sink",
     "version": "1",
-    "inputs": {"plugins": ["positions"], "content": false},
-    "tick": {"every": "round"},
-    "settings": {"window_rounds": 3, "drift_percentile": 5},
+    "inputs": {
+     "plugins": [
+      "positions"
+     ],
+     "content": false
+    },
+    "tick": {
+     "every": "round"
+    },
+    "settings": {
+     "window_rounds": 3,
+     "drift_percentile": 5
+    },
     "holds": "next-turn",
-    "recommends": ["reassign", "stop"]
+    "recommends": [
+     "reassign",
+     "stop"
+    ]
    },
    {
     "kind": "detector",
     "id": "redundant",
-    "plugin": "marc.redundant",
+    "plugin": "example.redundant",
     "version": "1",
-    "inputs": {"plugins": ["referee", "positions"], "content": false},
-    "tick": {"every": "round"},
+    "inputs": {
+     "plugins": [
+      "referee",
+      "positions"
+     ],
+     "content": false
+    },
+    "tick": {
+     "every": "round"
+    },
     "holds": "next-turn",
-    "recommends": ["reassign", "stop"]
+    "recommends": [
+     "reassign",
+     "stop"
+    ]
    }
   ]
  }
