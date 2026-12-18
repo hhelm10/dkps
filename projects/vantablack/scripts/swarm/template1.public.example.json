@@ -15,13 +15,15 @@
    "topic": {
     "type": "string",
     "title": "Topic to survey",
-    "default": "methods for detecting distribution shift in machine learning"
+    "default": "methods for detecting distribution shift in machine learning",
+    "maxLength": 300
    },
    "cutoff": {
     "type": "string",
     "format": "date",
     "title": "Papers published before",
-    "default": "2024-01-01"
+    "default": "2024-01-01",
+    "maxLength": 10
    }
   }
  },

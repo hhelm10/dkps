@@ -104,11 +104,12 @@ class Ledger:
 class Stream:
     """Events (and exact edges) to swint ingest from a background thread; nothing it does can stop the swarm.
     Unsent batches are kept in the run folder. The key is held here only and never written anywhere."""
-    def __init__(self, url, key, run, agents, out, exact_edges=False):
+    def __init__(self, url, key, run, agents, out, exact_edges=False, ca=None):
         u = urllib.parse.urlsplit(url or '')
         if url and not (u.scheme == 'https' or (u.scheme == 'http' and u.hostname in ('127.0.0.1', 'localhost'))):
             raise ValueError('swint url must be https (http only for a local test server)')
         self.url, self.key, self.exact = (url or '').rstrip('/'), key, exact_edges
+        self.tls = ssl.create_default_context(cadata=ca) if ca else ssl.create_default_context()   # ca: a private server's certificate
         self.run, self.agents, self.out, self.q, self.eq, self.stop = run, agents, out, queue.Queue(), queue.Queue(), threading.Event()
         self.res = Counter(); self.sent_agents = False; self.plock = threading.Lock()
         self.thread = threading.Thread(target=self._loop, daemon=True); self.thread.start()
@@ -118,7 +119,7 @@ class Stream:
             return dict(accepted=len(body['events']), inserted=0)
         req = urllib.request.Request(self.url + '/v1/ingest', data=json.dumps(body).encode(), method='POST',
                                      headers={'Authorization': f'Bearer {self.key}', 'Content-Type': 'application/json'})
-        with urllib.request.urlopen(req, timeout=30, context=ssl.create_default_context()) as r:
+        with urllib.request.urlopen(req, timeout=30, context=self.tls) as r:
             return json.loads(r.read())
 
     def _send(self, events, edges, tries=4):
@@ -273,7 +274,7 @@ def run_swarm(cfg):
                            cap_usd=None if dry else cfg['cap'], enforcement='cooperative'))
     if dry:
         run['mode'] = 'dry-run'
-    S = Stream(cfg.get('url'), cfg.get('key'), run, agents, out, exact_edges=cfg.get('exact_edges', False))
+    S = Stream(cfg.get('url'), cfg.get('key'), run, agents, out, exact_edges=cfg.get('exact_edges', False), ca=cfg.get('ca'))
     n_ev = Counter()
 
     def emit(kind, agent, payload, refs=None, parent=None, edge=None, now=False):

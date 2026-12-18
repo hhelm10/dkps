@@ -17,6 +17,7 @@ import json
 import os
 import queue
 import secrets
+import ssl
 import subprocess
 import sys
 import threading
@@ -30,9 +31,20 @@ KNOWN = {'ready', 'refused', 'spend', 'alert', 'done'}
 
 
 class Ingest(http.server.ThreadingHTTPServer):
-    def __init__(self, key):
+    def __init__(self, key, tls=None):
         self.key, self.bodies, self.ids, self.lock, self.bad_auth = key, [], {}, threading.Lock(), 0
         super().__init__(('127.0.0.1', 0), Handler)
+        if tls:                                                        # (cert file, key file): https with a private certificate
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(*tls)
+            self.socket = ctx.wrap_socket(self.socket, server_side=True)
+
+
+def private_cert(d):
+    """A throwaway self-signed certificate for 127.0.0.1, made with openssl; returns (cert, key, PEM text)."""
+    c, k = os.path.join(d, 'test-ca.pem'), os.path.join(d, 'test-ca.key')
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=127.0.0.1',
+                    '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', k, '-out', c], check=True, capture_output=True)
+    return c, k, open(c).read()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -62,11 +74,15 @@ def spec_for(n, rounds, mode='dry-run'):
     return s
 
 
-def scenario(label, start, act, logdir, env_extra=None):
-    """act(line, send) reacts to each stdout line; returns a report."""
-    key = start['swint']['key']
-    srv = Ingest(key); threading.Thread(target=srv.serve_forever, daemon=True).start()
-    start = copy.deepcopy(start); start['swint']['url'] = f'http://127.0.0.1:{srv.server_address[1]}'
+def scenario(label, start, act, logdir, env_extra=None, tls=None):
+    """act(line, send) reacts to each stdout line; returns a report. start['swint'] None: no server (as under --try)."""
+    key = start['swint']['key'] if start['swint'] else 'no-key-under-try'
+    srv = Ingest(key, tls[:2] if tls else None); threading.Thread(target=srv.serve_forever, daemon=True).start()
+    start = copy.deepcopy(start)
+    if start['swint']:
+        start['swint']['url'] = f'{"https" if tls else "http"}://127.0.0.1:{srv.server_address[1]}'
+        if tls:
+            start['swint']['ca'] = tls[2]
     env = dict(PATH='/usr/bin:/bin', HOME=os.environ.get('HOME', '/tmp'), LANG='C.UTF-8', **(env_extra or {}))
     errlog = os.path.join(logdir, f'{label}.stderr.log')
     p = subprocess.Popen([PY, os.path.join(HERE, 'swint_runner_adapter.py')], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -103,7 +119,7 @@ def scenario(label, start, act, logdir, env_extra=None):
                 problems.append('first line is not ready/refused')
         if d.get('type') == 'spend' and start['mode'] == 'dry-run':
             problems.append('spend line in a dry run')
-        if d.get('type') == 'alert':
+        if d.get('type') == 'alert' and start['swint']:                # under --try there is no swint to reach
             got = srv.ids.get(d['id'])
             if not got:
                 problems.append(f'alert {d["id"]}: its event had not reached swint before the line')
@@ -111,6 +127,7 @@ def scenario(label, start, act, logdir, env_extra=None):
                 pl = got[1]['payload']
                 if pl.get('summary') != d['summary'] or pl.get('actions') != d['actions'] or got[1]['payload'].get('about') != d['agent']:
                     problems.append(f'alert {d["id"]}: event and line differ')
+        if d.get('type') == 'alert':
             if len(d['summary']) > 1000:
                 problems.append('summary over 1000 characters')
         lines.append((time.time() - t0, d))
@@ -200,6 +217,27 @@ def main():
     r['eof_to_exit_s'] = round(r['ended_at'] - marks['closed'], 2) if 'closed' in marks else None
     if r['eof_to_exit_s'] is None or r['eof_to_exit_s'] > 5:
         r['problems'].append('did not stop within 5 s of stdin closing')
+    reports.append(r)
+
+    # 3b. as under `swint runner --try`: swint is null, so no events are sent; and a stop with why runner
+    def stop_runner(d, send, p):
+        if d['type'] == 'alert' and 'stop2' not in marks:
+            marks['stop2'] = time.time(); send(dict(type='stop', why='runner'))
+        if d['type'] in ('done', 'refused'):
+            p.stdin.close()
+    st = base('try', rounds=6); st['swint'] = None
+    r, lines = scenario('try-null-swint-stop-runner', st, stop_runner, logdir)
+    if r['events']:
+        r['problems'].append('events sent although swint is null')
+    if not any(d['type'] == 'done' for _, d in lines):
+        r['problems'].append('no done')
+    reports.append(r)
+
+    # 3c. https with a private certificate passed as ca
+    tls = private_cert(logdir)
+    r, _ = scenario('https-private-ca', base('tls', rounds=2), answer, logdir, tls=tls)
+    if not r['events']:
+        r['problems'].append('no events reached the https server')
     reports.append(r)
 
     # 4. refusals: 9 researchers; a live run without model keys (no call can happen); 21 rounds

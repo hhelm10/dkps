@@ -1,6 +1,8 @@
 """Entry point for `swint runner` (runner protocol 1): runs template 1 (live_run.run_swarm) from a start line.
 
-stdin   start (first, once), decision, stop; unknown types are ignored; stdin closing stops everything at once.
+stdin   start (first, once), decision, stop (why: operator, spend, time, lost or runner; all handled alike); unknown types
+        are ignored; stdin closing stops everything at once. swint may be null (--try): then no events are sent; it may
+        carry ca, a private server's certificate, which the event stream then trusts.
 stdout  only protocol lines: ready | refused, spend, alert, done. Everything else (this program's and the swarm
         code's prints, at the file-descriptor level) goes to stderr, which the runner keeps on the machine.
 Keys    the run key from start goes only to the event stream's Authorization header; it is never printed, logged,
@@ -11,7 +13,8 @@ Gate    a person: every alert's event goes to swint first, then its line; the ag
         the next turn, not an operation).
 Limits  live: the cap is the smallest of the launch's limits.usd, the spec's budget and MAX_USD; every call is reserved
         at its worst case first, so no call starts that could cross it. minutes: no call starts in the last 30 s.
-        dry-run: a stub model and stub embeddings; no provider is called and no spend line is sent.
+        dry-run: a stub model and stub embeddings; *_API_KEY variables are removed and the openai package is blocked
+        before the swarm starts, so no model can be called whatever the code does; no spend line is sent.
 """
 import json
 import os
@@ -110,9 +113,11 @@ def check(start):
         missing = [k for k in ('OPENROUTER_API_KEY', 'OPENAI_API_KEY') if not os.environ.get(k)]
         if missing:
             return 'model keys: not in the runner env file (' + ', '.join(missing) + ')'
-    sw = start.get('swint') or {}
-    if not sw.get('url') or not sw.get('key'):
-        return 'swint: url and key are needed'
+    sw = start.get('swint')
+    if sw is not None and (not isinstance(sw, dict) or not sw.get('url') or not sw.get('key')):
+        return 'swint: url and key are needed (or null under --try, when no events are sent)'
+    if sw is None and mode == 'live':
+        return 'swint: a live run reports its events'
     if not re.fullmatch(r'[A-Za-z0-9._:@-]{1,128}', str(start.get('run', ''))):
         return 'run: not a run id'
     return None
@@ -166,6 +171,10 @@ def main():
 
     spec, mode, limits = start['spec'], start['mode'], start.get('limits') or {}
     dry = mode == 'dry-run'
+    if dry:                                                            # no model can be called: no keys, no client library
+        for k in [k for k in os.environ if k.endswith('_API_KEY')]:
+            del os.environ[k]
+        sys.modules['openai'] = None                                   # `import openai` now fails
     cap = 0.0 if dry else min(float(limits['usd']), float((spec.get('budget') or {}).get('usd', MAX_USD)), MAX_USD)
     deadline = time.time() + float(limits['minutes']) * 60 - 30 if limits.get('minutes') else None
     stop, eof, why_stop = threading.Event(), threading.Event(), {}
@@ -193,7 +202,8 @@ def main():
                agents=int(spec['types'][0]['n']), rounds=int(spec['schedule']['rounds']), cap=cap,
                seed=int(spec['schedule'].get('seed', 101)), mode=mode,
                gate='observe' if spec['gate']['mode'] == 'observe' else ('person' if spec['gate'].get('reviewer', 'person') == 'person' else 'model'),
-               url=start['swint']['url'], key=start['swint']['key'], exact_edges=True,
+               url=(start.get('swint') or {}).get('url'), key=(start.get('swint') or {}).get('key'),
+               ca=(start.get('swint') or {}).get('ca'), exact_edges=True,
                out=os.path.join(LR.ROOT, 'data', 'derived', 'swarm', 'runner', run_id), prices=os.path.join(LR.ROOT, 'templates', 'catalog_prices.json'),
                faults=False, est_stop=False, on_spend=on_spend, gate_io=gio, stop=stop, deadline=deadline, close_timeout=4)
     result = {}
