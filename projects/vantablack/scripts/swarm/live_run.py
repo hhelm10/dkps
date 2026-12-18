@@ -10,7 +10,7 @@ cc_run.py / pnp_run.py run the swarm unchanged in logic; this file swaps the mod
             templates/catalog_prices.json (never from constants here).
   stop      after round 3, if the cost per agent-round so far is above STOP_FACTOR x the estimate, the run stops.
   events    one swint event per operation, streamed to the ingest API every few seconds (real times). Store reads go as
-            `observation` events with op memory_read until the API has `memory_read`; edges go as `refs` on the event
+            `memory_read` events only (store, key, version; entries are written once, so version "1"); edges go as `refs` on the event
             that caused them and, in the draft format with explicit targets, to the local events file.
   faults    planted silently (only in the ground-truth file, never in the stream), each on its own agent, from FAULT_ROUND.
 
@@ -338,7 +338,7 @@ def main():
             for x in mem['leads'] + mem['dead'] + mem.get('reports', []):
                 if f'[{x["id"]}]' in sec:
                     store = 'leads' if x['id'].startswith('L') or x.get('revived') else 'dead_ends' if x['id'][0] in 'DK' else 'reports'
-                    emit('observation', name(i), dict(op='memory_read', store=store, key=x['id'], author=name(x['agent'])),
+                    emit('memory_read', name(i), dict(store=store, key=x['id'], version='1', author=name(x['agent'])),
                          refs=dict(store=store, author=name(x['agent'])), edge=(name(x['agent']), name(i), 'shares-store', f'{store}:{x["id"]}'))
         return _plan(i, t, st, lib, board, mem, seed)
 
@@ -410,7 +410,7 @@ def main():
         for x in mem['leads'] + mem['dead']:
             if x['id'] not in before:
                 store = 'leads' if x['id'].startswith('L') else 'dead_ends'
-                emit('memory_write', 'referee', dict(store=store, key=x['id'], value=x['approach'], author=name(x['agent'])), refs=dict(store=store, author=name(x['agent'])))
+                emit('memory_write', 'referee', dict(store=store, key=x['id'], version='1', value=x['approach'], author=name(x['agent'])), refs=dict(store=store, author=name(x['agent'])))
         done['agent_rounds'] += len(reviews); done['round'] = t + 1
         emit('metric', None, dict(name='spend_usd', value=round(L.spent, 6), round=t + 1, agent_rounds=done['agent_rounds']))
         print(f'round {t + 1}: spent ${L.spent:.4f} ({L.spent / max(1, done["agent_rounds"]):.6f} per agent-round); stream {dict(S.res)}', flush=True)
