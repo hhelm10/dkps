@@ -276,7 +276,7 @@ def main():
                     v = np.asarray(d.embedding, np.float32); P._qcache[k] = v / np.linalg.norm(v)
         return np.stack([P._qcache[k] for k in keys])
     P.embed_queries = embed_queries
-    P.save_qcache = lambda: None
+    # P.save_qcache stays: it writes this run's embeddings to <run folder>/query_emb.npz (P.QCACHE_W), so positions can be recomputed with no calls
 
     # ---- identical starts
     _run = P.run
