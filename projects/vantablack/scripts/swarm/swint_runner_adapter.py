@@ -179,7 +179,7 @@ def main():
     deadline = time.time() + float(limits['minutes']) * 60 - 30 if limits.get('minutes') else None
     stop, eof, why_stop = threading.Event(), threading.Event(), {}
     gio = GateIO()
-    holder = {}
+    holder = {}                                                        # run_swarm puts its ledger here
 
     def on_spend(usd, estimate):
         if not dry:
@@ -205,7 +205,7 @@ def main():
                url=(start.get('swint') or {}).get('url'), key=(start.get('swint') or {}).get('key'),
                ca=(start.get('swint') or {}).get('ca'), exact_edges=True,
                out=os.path.join(LR.ROOT, 'data', 'derived', 'swarm', 'runner', run_id), prices=os.path.join(LR.ROOT, 'templates', 'catalog_prices.json'),
-               faults=False, est_stop=False, on_spend=on_spend, gate_io=gio, stop=stop, deadline=deadline, close_timeout=4)
+               faults=False, est_stop=False, on_spend=on_spend, gate_io=gio, stop=stop, deadline=deadline, close_timeout=4, holder=holder)
     result = {}
 
     def swarm():
@@ -227,6 +227,12 @@ def main():
     if stop.is_set() and w.is_alive():                                 # finish within the runner's 5 seconds
         w.join(4)
         log(f'stopped ({why_stop.get("why")}); swarm thread {"ended" if not w.is_alive() else "still in a call, left behind"}')
+    if stop.is_set() and not dry and holder.get('ledger') is not None:  # calls left behind: their worst case, as estimates
+        left = holder['ledger'].abandon()
+        for usd in left:
+            say(dict(type='spend', usd=round(float(usd), 8), estimate=True))
+        if left:
+            log(f'{len(left)} call(s) abandoned under way; reported at their upper estimate, ${sum(left):.6f}')
     s = result.get('summary') or {}
     log(json.dumps({k: s.get(k) for k in ('run_id', 'status', 'reason', 'rounds_done', 'agent_rounds', 'spent_usd', 'stream')}))
     say(dict(type='done'))

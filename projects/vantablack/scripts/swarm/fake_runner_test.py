@@ -64,6 +64,45 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class Provider(http.server.ThreadingHTTPServer):
+    """A local stand-in for OpenRouter and OpenAI (live mode without spending): canned answers with a reported cost; the
+    call numbered `hang_at` hangs, and `hanging` is set while it does."""
+    def __init__(self, hang_at):
+        sys.path.insert(0, HERE)
+        import live_run
+        self.stub, self.emb, self.hang_at, self.n, self.hanging, self.lock = live_run._stub_chat, live_run._stub_embedding, hang_at, 0, threading.Event(), threading.Lock()
+        self.cost = 0.0
+        super().__init__(('127.0.0.1', 0), ProviderHandler)
+
+
+class ProviderHandler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        srv = self.server
+        body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))))
+        if self.path.endswith('/embeddings'):
+            xs = body['input'] if isinstance(body['input'], list) else [body['input']]
+            out = dict(object='list', model=body['model'], data=[dict(object='embedding', index=k, embedding=srv.emb(str(x)).tolist()) for k, x in enumerate(xs)],
+                       usage=dict(prompt_tokens=10 * len(xs), total_tokens=10 * len(xs)))
+        else:
+            with srv.lock:
+                srv.n += 1; n = srv.n
+            if n == srv.hang_at:
+                srv.hanging.set(); time.sleep(40)
+            content = json.dumps(srv.stub(body['messages'], body.get('seed')))
+            out = dict(id=f'fake-{n}', object='chat.completion', created=int(time.time()), model=body['model'], provider='FakeHost',
+                       choices=[dict(index=0, message=dict(role='assistant', content=content), finish_reason='stop')],
+                       usage=dict(prompt_tokens=100, completion_tokens=50, total_tokens=150, cost=0.00001))
+        data = json.dumps(out).encode()
+        try:
+            self.send_response(200); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(data)))
+            self.end_headers(); self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def log_message(self, *a):
+        pass
+
+
 def spec_for(n, rounds, mode='dry-run'):
     t = json.load(open(TEMPLATE))
     s = copy.deepcopy(t['swarm'])
@@ -74,7 +113,7 @@ def spec_for(n, rounds, mode='dry-run'):
     return s
 
 
-def scenario(label, start, act, logdir, env_extra=None, tls=None):
+def scenario(label, start, act, logdir, env_extra=None, tls=None, watch=None):
     """act(line, send) reacts to each stdout line; returns a report. start['swint'] None: no server (as under --try)."""
     key = start['swint']['key'] if start['swint'] else 'no-key-under-try'
     srv = Ingest(key, tls[:2] if tls else None); threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -97,6 +136,8 @@ def scenario(label, start, act, logdir, env_extra=None, tls=None):
         except (BrokenPipeError, ValueError):
             pass
     send(start)
+    if watch:
+        threading.Thread(target=watch, args=(send,), daemon=True).start()
     first_at = None
     while True:
         try:
@@ -117,6 +158,8 @@ def scenario(label, start, act, logdir, env_extra=None, tls=None):
             first_at = time.time() - t0
             if d.get('type') not in ('ready', 'refused'):
                 problems.append('first line is not ready/refused')
+        if d.get('type') == 'spend' and not isinstance(d.get('usd'), (int, float)):
+            problems.append('spend line without an amount')
         if d.get('type') == 'spend' and start['mode'] == 'dry-run':
             problems.append('spend line in a dry run')
         if d.get('type') == 'alert' and start['swint']:                # under --try there is no swint to reach
@@ -240,10 +283,32 @@ def main():
         r['problems'].append('no events reached the https server')
     reports.append(r)
 
-    # 4. refusals: 9 researchers; a live run without model keys (no call can happen); 21 rounds
     def close_on_end(d, send, p):
         if d['type'] in ('done', 'refused'):
             p.stdin.close()
+
+    # 3d. live mode against the local fake provider (no real provider is reachable: fake keys, local URL): the runner
+    #     stops while a call hangs; the abandoned call must come as a spend line with "estimate": true before done
+    prov = Provider(hang_at=12); threading.Thread(target=prov.serve_forever, daemon=True).start()
+    env = dict(OPENROUTER_API_KEY='fake-not-a-key', OPENAI_API_KEY='fake-not-a-key', T1_TEST_PROVIDER_URL=f'http://127.0.0.1:{prov.server_address[1]}')
+
+    def stop_while_hanging(send):
+        prov.hanging.wait(120); marks['stop3'] = time.time(); send(dict(type='stop', why='operator'))
+    r, lines = scenario('live-fake-provider-stop-midcall', base('live2', mode='live', rounds=3, usd=0.5), close_on_end, logdir, env_extra=env,
+                        watch=stop_while_hanging)
+    after = [d for t_, d in lines if marks.get('stop3') and d['type'] == 'spend' and d.get('estimate')]
+    order = [d['type'] for _, d in lines]
+    r['spend_lines'] = sum(1 for d in order if d == 'spend'); r['estimate_lines_after_stop'] = len(after)
+    r['spend_total'] = round(sum(d['usd'] for _, d in lines if d['type'] == 'spend'), 8)
+    if not prov.hanging.is_set():
+        r['problems'].append('no call hung: the test did not stop mid-call')
+    if not after:
+        r['problems'].append('no estimated spend line for the abandoned call')
+    if 'done' not in order or any(t_ == 'spend' for t_ in order[order.index('done') + 1:] if 'done' in order):
+        r['problems'].append('no done, or a spend line after done')
+    reports.append(r)
+
+    # 4. refusals: 9 researchers; a live run without model keys (no call can happen); 21 rounds
     for label, st in (('refuse-n9', base('n9', n=9)), ('refuse-live-no-keys', base('live', mode='live', usd=0.1)),
                       ('refuse-rounds21', base('r21', rounds=21))):
         r, lines = scenario(label, st, close_on_end, logdir)

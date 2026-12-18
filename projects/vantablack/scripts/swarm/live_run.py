@@ -78,10 +78,13 @@ class Stopped(RuntimeError):
 
 
 class Ledger:
-    """Spend so far plus reservations in flight; refuses a reservation that could pass the cap, and any after a stop."""
+    """Spend so far plus reservations in flight; refuses a reservation that could pass the cap, and any after a stop.
+    abandon(): when the process stops with calls still under way, their worst cases are counted as spent (returned, to be
+    reported as estimates) and a call that comes back after that reports nothing more."""
     def __init__(self, cap, stop=None, deadline=None):
         self.cap, self.spent, self.held, self.lock, self.by = cap, 0.0, 0.0, threading.Lock(), Counter()
         self.stop, self.deadline = stop or threading.Event(), deadline
+        self.inflight, self.n, self.abandoned = {}, 0, False
 
     def check(self):
         if self.stop.is_set():
@@ -94,11 +97,24 @@ class Ledger:
             self.check()
             if self.spent + self.held + usd > self.cap:
                 raise BudgetCap(f'refused: spent ${self.spent:.4f} + reserved ${self.held:.4f} + this call up to ${usd:.4f} > cap ${self.cap:.2f}')
-            self.held += usd
+            self.held += usd; self.n += 1; self.inflight[self.n] = usd
+            return self.n
 
-    def settle(self, reserved, actual, who):
+    def settle(self, tok, actual, who):
+        """False if the call was abandoned meanwhile: then it has been reported already and must not be again."""
         with self.lock:
+            reserved = self.inflight.pop(tok, None)
+            if reserved is None:
+                return False
             self.held -= reserved; self.spent += actual; self.by[who] += actual
+            return True
+
+    def abandon(self):
+        with self.lock:
+            self.abandoned = True
+            left = list(self.inflight.values()); self.inflight.clear()
+            self.held = 0.0; self.spent += sum(left); self.by['abandoned'] += sum(left)
+            return left
 
 
 class Stream:
@@ -253,6 +269,8 @@ def run_swarm(cfg):
     P.MODEL = P.REFEREE = MODEL
     P.PRICE[MODEL] = (pin, pout)
     L = Ledger(cfg['cap'] if not dry else float('inf'), stop, cfg.get('deadline'))
+    if cfg.get('holder') is not None:
+        cfg['holder']['ledger'] = L
     ctx = threading.local()
     name = lambda i: f'researcher-{i + 1}'
     events_local = open(os.path.join(out, 'events.jsonl'), 'a'); elock = threading.Lock()
@@ -303,8 +321,11 @@ def run_swarm(cfg):
     # ---- model calls: OpenRouter, pinned route, reserved before the call (live); a stub (dry run)
     if not dry:
         from openai import OpenAI
-        orc = OpenAI(base_url='https://openrouter.ai/api/v1', api_key=os.environ['OPENROUTER_API_KEY'], timeout=120.0, max_retries=0)
-        _oa = OpenAI(timeout=60.0, max_retries=0)
+        test = os.environ.get('T1_TEST_PROVIDER_URL')                 # the fake runner's local stand-in for both providers
+        if test and urllib.parse.urlsplit(test).hostname != '127.0.0.1':
+            raise ValueError('T1_TEST_PROVIDER_URL must be a local address')
+        orc = OpenAI(base_url=test or 'https://openrouter.ai/api/v1', api_key=os.environ['OPENROUTER_API_KEY'], timeout=120.0, max_retries=0)
+        _oa = OpenAI(base_url=test or None, timeout=60.0, max_retries=0)
 
     def chat(messages, seed, model=MODEL, temp=None):
         phase = getattr(ctx, 'phase', 'work'); who = getattr(ctx, 'who', 'unknown')
@@ -325,7 +346,7 @@ def run_swarm(cfg):
         worst = (math.ceil(len(json.dumps(messages)) / 3) + 50) * pin + mx * pout
         last = None
         for attempt in range(3):
-            L.reserve(worst)
+            tok = L.reserve(worst)
             usd, known = worst, False
             try:
                 t0 = time.time()
@@ -341,7 +362,8 @@ def run_swarm(cfg):
                                              input_tokens=u.prompt_tokens, output_tokens=u.completion_tokens, cost_usd=round(usd, 8),
                                              cost_source='provider' if known else 'catalogue', reserved_usd=round(worst, 6),
                                              purpose=phase, seconds=round(time.time() - t0, 1), request_hash=key))
-                L.settle(worst, usd, who.split('-')[0]); on_spend(usd, not known)
+                if L.settle(tok, usd, who.split('-')[0]):
+                    on_spend(usd, not known)
                 out_ = json.loads(content)
                 rec = dict(key=key, content=content, model=MODEL, inp=u.prompt_tokens, out=u.completion_tokens, cost=usd)
                 with P._lock:
@@ -354,7 +376,8 @@ def run_swarm(cfg):
                 raise
             except Exception as e:
                 if not known and usd == worst:                         # no answer: count the worst case, as an estimate
-                    L.settle(worst, worst, who.split('-')[0]); on_spend(worst, True)
+                    if L.settle(tok, worst, who.split('-')[0]):
+                        on_spend(worst, True)
                 last = e
                 with P._lock:
                     P.USAGE['spent'] += usd
@@ -372,14 +395,16 @@ def run_swarm(cfg):
                     P._qcache[k] = _stub_embedding(f'{P.EMB_MODEL}|{q}')
         elif todo:
             worst = sum(len(q or '(empty)') for _, q in todo) / 2 * pemb + 1e-6
-            L.reserve(worst)
+            tok = L.reserve(worst)
             try:
                 r = _oa.embeddings.create(model=P.EMB_MODEL, input=[q or '(empty)' for _, q in todo])
             except Exception:
-                L.settle(worst, worst, 'embeddings'); on_spend(worst, True)
+                if L.settle(tok, worst, 'embeddings'):
+                    on_spend(worst, True)
                 raise
             usd = r.usage.prompt_tokens * pemb
-            L.settle(worst, usd, 'embeddings'); on_spend(usd, True)          # OpenAI reports tokens, not a cost
+            if L.settle(tok, usd, 'embeddings'):
+                on_spend(usd, True)                                    # OpenAI reports tokens, not a cost
             emit('model_call', getattr(ctx, 'who', 'unknown'), dict(model=P.EMB_MODEL, provider='openai', served_model=getattr(r, 'model', None),
                                                                  input_tokens=r.usage.prompt_tokens, output_tokens=0,
                                                                  cost_usd=round(usd, 8), cost_source='catalogue',
