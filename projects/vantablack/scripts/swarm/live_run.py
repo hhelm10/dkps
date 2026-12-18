@@ -229,6 +229,7 @@ def main():
                 usd = float(rep) if rep is not None else u.prompt_tokens * pin + u.completion_tokens * pout
                 content = r.choices[0].message.content or ''
                 emit('model_call', who, dict(model=MODEL, provider='openrouter', route=ROUTE, served_by=getattr(r, 'provider', None),
+                                             served_model=getattr(r, 'model', None),
                                              input_tokens=u.prompt_tokens, output_tokens=u.completion_tokens, cost_usd=round(usd, 8),
                                              cost_source='provider' if rep is not None else 'catalogue', reserved_usd=round(worst, 6),
                                              purpose=phase, seconds=round(time.time() - t0, 1), request_hash=key))
@@ -261,6 +262,10 @@ def main():
             L.reserve(worst)
             r = _oa.embeddings.create(model=P.EMB_MODEL, input=[q or '(empty)' for _, q in todo])
             L.settle(worst, r.usage.prompt_tokens * pemb, 'embeddings')
+            emit('model_call', getattr(ctx, 'who', 'unknown'), dict(model=P.EMB_MODEL, provider='openai', served_model=getattr(r, 'model', None),
+                                                                 input_tokens=r.usage.prompt_tokens, output_tokens=0,
+                                                                 cost_usd=round(r.usage.prompt_tokens * pemb, 8), cost_source='catalogue',
+                                                                 reserved_usd=round(worst, 8), purpose='embedding', texts=len(todo)))
             with P._lock:
                 P.USAGE['spent'] += r.usage.prompt_tokens * pemb
                 for (k, _), d in zip(todo, r.data):
