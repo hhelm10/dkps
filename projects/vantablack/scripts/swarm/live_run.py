@@ -12,6 +12,9 @@ cc_run.py / pnp_run.py run the swarm unchanged in logic; this file swaps the mod
   events    one swint event per operation, streamed to the ingest API every few seconds (real times). Store reads go as
             `memory_read` events only (store, key, version; entries are written once, so version "1"); edges go as `refs` on the event
             that caused them and, in the draft format with explicit targets, to the local events file.
+  monitor   alerts carry severity (watch: redundant alone; warning: one dead-end or sink alert; alarm: two kinds at once
+            or alerted the round before too; info: a wake opening); each action_receipt has parent_id = its decision event;
+            every live agent's position each round goes as an observation (feature position: space, vector, xy, nearest).
   faults    planted silently (only in the ground-truth file, never in the stream), each on its own agent, from FAULT_ROUND.
 
     python swarm/live_run.py --agents 8 --rounds 20 --cap 0.50 --swarm research-complexity-smoke [--dry]
@@ -378,6 +381,8 @@ def main():
 
     _apply, _mon, _upd = P.apply_decision, P.monitor_step, P.update_memory
 
+    held = []                                                          # receipts wait for the decision event they answer
+
     def apply_decision(i, dec, t, st, mem, seed):
         _apply(i, dec, t, st, mem, seed)
         if dec['action'] == 'continue':
@@ -385,22 +390,70 @@ def main():
         tgt = dec.get('target') or ''
         kind, v = tgt.split(':') if ':' in tgt else (tgt, '')
         src = int(v) - 1 if kind == 'fork' else st['local_ideas'][int(v)]['keeper'] if kind == 'local' else None
-        rid = emit('action_receipt', 'operator', dict(op=dec['action'], target=name(i), choice=tgt, enforcement='cooperative', by='model reviewer',
-                                                      reason=dec.get('reason', '')), refs=dict(about=name(i)),
-                   edge=(name(src), name(i), 'forks', f'fork:{kind}') if src is not None and src != i else None)
-        emit('state', name(i), dict(state='stopped' if dec['action'] == 'stop' else 'reallocated', to=kind or None), parent=rid)
+        held.append((i, dec, kind, tgt, src))
     P.apply_decision = apply_decision
+
+    def receipts(i, decision_id):
+        for h in [h for h in held if h[0] == i]:
+            held.remove(h)
+            _, dec, kind, tgt, src = h
+            rid = emit('action_receipt', 'operator', dict(op=dec['action'], target=name(i), choice=tgt, enforcement='cooperative', by='model reviewer',
+                                                          reason=dec.get('reason', '')), refs=dict(about=name(i)), parent=decision_id,
+                       edge=(name(src), name(i), 'forks', f'fork:{kind}') if src is not None and src != i else None)
+            emit('state', name(i), dict(state='stopped' if dec['action'] == 'stop' else 'reallocated', to=kind or None), parent=rid)
+
+    seen_pos = {}
+    _detect = P.pm.detect
+
+    def detect(*args, **kw):
+        alerts, thr, pos = _detect(*args, **kw)
+        seen_pos.update(pos=pos, thr=thr)
+        return alerts, thr, pos
+    P.pm.detect = detect
+    last_alert = {}
+
+    def severity(i, kinds, t):
+        """watch: redundant alone; warning: one dead-end or sink alert; alarm: two kinds at once, or alerted in the round before too."""
+        if len(kinds) > 1 or last_alert.get(i) == t - 1:
+            return 'alarm'
+        return 'watch' if set(kinds) == {'redundant'} else 'warning'
+
+    def positions(t, live):
+        pos, lib = seen_pos.get('pos') or {}, P.PAPER_POS is not None
+        now = {i: np.asarray(pos[(t, i)], float) for i in live if (t, i) in pos}
+        for i, z in now.items():
+            near = min(((1 - float(z @ w), j) for j, w in now.items() if j != i), default=None)
+            emit('observation', name(i), dict(
+                feature='position', plugin='marc.paper-positions' if lib else 'marc.probe-positions', round=t + 1,
+                space=f'library-pca-{len(z)}' if lib else f'probe-answers-{len(z)}', metric='cosine',
+                vector=[round(float(c), 5) for c in z], xy=[round(float(z[0]), 5), round(float(z[1]), 5)] if lib else None,
+                close_below=round(float(seen_pos['thr']), 5),
+                nearest=dict(agent=name(near[1]), distance=round(near[0], 5)) if near else None), refs=dict(about=name(i)))
 
     def monitor_step(t, rounds, res, st, mem, raw, seed, monitor, gate, decisions):
         ctx.who, ctx.t, ctx.phase = 'monitor', t, 'gate'
+        seen_pos.clear()
         o, pending = _mon(t, rounds, res, st, mem, raw, seed, monitor, gate, decisions)
+        positions(t, sorted(i for (tt, i) in (seen_pos.get('pos') or {}) if tt == t))
         if o:
             for e in o['alerts']:
-                aid = emit('annotation', 'monitor', dict(type='alert', plugins=[f'marc.{k.replace(" ", "-")}' for k in e['kinds']], about=name(e['agent']),
-                                                         evidence=e['text'], keep=name(e['keep']) if e.get('keep') is not None else None,
+                i, sev = e['agent'], severity(e['agent'], e['kinds'], t)
+                last_alert[i] = t
+                aid = emit('annotation', 'monitor', dict(type='alert', severity=sev, plugins=[f'marc.{k.replace(" ", "-")}' for k in e['kinds']],
+                                                         about=name(i), evidence=e['text'], keep=name(e['keep']) if e.get('keep') is not None else None,
                                                          dead=[h['id'] for h in e.get('dead', [])], threshold=o['threshold'], round=t + 1),
-                           refs=dict(about=name(e['agent'])))
-                emit('annotation', 'gatekeeper', dict(type='decision', reviewer='model', about=name(e['agent']), **e['decision']), parent=aid)
+                           refs=dict(about=name(i)))
+                did = emit('annotation', 'gatekeeper', dict(type='decision', reviewer='model', about=name(i), **e['decision']), parent=aid)
+                receipts(i, did)
+            for e in o.get('wakes') or []:
+                if e.get('agent') is None:
+                    continue
+                aid = emit('annotation', 'monitor', dict(type='alert', severity='info', plugins=['marc.wake'], about=name(e['lead']),
+                                                         evidence=e['text'], round=t + 1), refs=dict(about=name(e['lead'])))
+                did = emit('annotation', 'gatekeeper', dict(type='decision', reviewer='model', about=name(e['agent']), **e['decision']), parent=aid)
+                receipts(e['agent'], did)
+        for h in list(held):                                           # applied without a decision event (none expected)
+            receipts(h[0], None)
         return o, pending
     P.monitor_step = monitor_step
 
