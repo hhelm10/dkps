@@ -1,0 +1,17 @@
+{
+  "$draft": "Template 1's reference fixture: a swarm created as a copy of a recording. Overrides of template.json that reproduce the recorded run exactly (cache-only replay: scripts/swarm/swint_replay.py).",
+  "from_recording": {"run": "solo_mon1_llm_sink5avg5_nosum_alertdead_wake_quantum_k16_t0_pp50nn10_b3_p2", "seed": 10,
+                     "path": "data/derived/swarm/cc/seed10/solo_mon1_llm_sink5avg5_nosum_alertdead_wake_quantum_k16_t0_pp50nn10_b3_p2.json",
+                     "caches": {"llm": "llm_cache_qp10.jsonl", "embeddings": "query_emb_qp10.npz", "paired_baseline": "qb10"},
+                     "recorded_at": "2026-12-07", "spent_usd": 3.0215, "rounds": 67},
+  "template": {"id": "research-complexity", "version": "0.1.0"},
+  "inputs": {"field": "quantum computational complexity theory"},
+  "overrides": {
+    "types.t1.start": {"mode": "briefs", "briefs_from": "subfield_quantum_k16.json", "rule": "agent i gets subtopic i mod 16"},
+    "resources.library.ref.subset": {"from": "subfield_quantum_k16.json", "field": "library_ids", "docs": 1832},
+    "plugins.heldout-coverage.params.heldout.subset": {"from": "subfield_quantum_k16.json", "field": "heldout_ids"},
+    "gate": "llm",
+    "plugins+": [{"id": "llm-gatekeeper", "type": "gate", "params": {"model": {"provider": "openai", "id": "gpt-4.1-mini-2025-04-14"}, "options": ["continue", "reallocate", "stop"], "summary": false, "wake": true}}]
+  },
+  "cli": "PNP_CACHE_TAG=qp10 PNP_PAIR_TAG=qb10 cc_run.py --seed 10 --budget 3 --no-memory --subfield quantum_k16 --probe-call --paper-pos 50 --pos-pct 10 --monitor 1 --gate llm --sink 5 --sink-x 5 --no-summary --wake"
+}

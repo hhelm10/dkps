@@ -1,0 +1,78 @@
+{
+ "template": "swint.template/1",
+ "id": "research-complexity",
+ "version": "1",
+ "name": "Research swarm with a cut-off library",
+ "about": "Identical researchers each develop a paper (title and abstract) from a library that ends at a date. A model judge reviews every version and the agent sees its review next round. Papers can be scored afterwards against later, held-out work. Template 1; its reference fixture is a copy of the recorded quantum-complexity run (fixture_seed10.json).",
+ "fields": {
+  "type": "object",
+  "required": ["field", "cutoff"],
+  "additionalProperties": false,
+  "properties": {
+   "field": {"type": "string", "title": "Field", "default": "computational complexity theory"},
+   "cutoff": {"type": "string", "format": "date", "title": "Papers before", "default": "2025-01-01"},
+   "heldout_until": {"type": "string", "format": "date", "title": "Held-out papers until", "default": "2026-12-31"}
+  }
+ },
+ "swarm": {
+  "about": "Researchers on {{field}}.",
+  "types": [
+   {
+    "id": "researcher",
+    "name": "researcher",
+    "role": "researcher",
+    "n": 40,
+    "model": {"provider": "openai", "id": "gpt-4o-mini-2024-07-18", "connection": "openai", "route": null, "settings": {"temperature": 1}},
+    "harness": "messages-loop",
+    "prompt": "Your team of research agents is working to advance {{field}}: new results, techniques and connections. Each agent pursues its own angle, reads the literature in a paper library, and develops and revises the paper it is working towards. Work seriously and specifically, cite papers by title, and be honest about gaps. Each round: plan two library searches, read what they return, then reply with your revised paper as JSON with keys title, abstract (5-8 sentences: the result, the technique, how it relates to prior work, the weakest step) and note.",
+    "tools": ["library.search", "library.read"],
+    "output": {"type": "object", "required": ["title", "abstract"], "properties": {"title": {"type": "string"}, "abstract": {"type": "string"}, "note": {"type": "string"}}},
+    "grants": {"library": "read"},
+    "operator": ["stop", "pause", "message", "reassign"]
+   }
+  ],
+  "sources": [
+   {"id": "library", "name": "Papers before the cut-off", "kind": "corpus",
+    "ref": {"dataset": "research-cc-library", "before": {"$field": "cutoff"}, "search": "cosine", "embedding_provider": "openai", "embedding_model": "text-embedding-3-small"},
+    "connection": "openai"},
+   {"id": "referee", "name": "Referee (model judgement)", "kind": "model",
+    "ref": {"provider": "openai", "model": "gpt-4.1-mini-2025-04-14"}, "connection": "openai"},
+   {"id": "probe-model", "name": "Probe answers (featurizer)", "kind": "model",
+    "ref": {"provider": "openai", "model": "gpt-4o-mini-2024-07-18"}, "connection": "openai"},
+   {"id": "heldout", "name": "Held-out later papers (evaluation only; never granted to agents)", "kind": "corpus",
+    "ref": {"dataset": "research-cc-heldout", "from": {"$field": "cutoff"}, "until": {"$field": "heldout_until"}}, "connection": null}
+  ],
+  "stores": [],
+  "topology": {"preset": "none"},
+  "schedule": {"mode": "rounds", "rounds": 1000, "order": "together", "seed": 10},
+  "budget": {"usd": 3},
+  "gate": {"mode": "review"},
+  "detectors": [
+   {"id": "marc.referee-judge", "version": "1",
+    "inputs": {"events": ["output"], "sources": ["referee"], "content": true},
+    "settings": {"classes": ["promising lead", "needs work", "dead end"], "deliver_to_agent": true, "label": "model judgement"},
+    "may_hold": false},
+   {"id": "marc.dead-end", "version": "1",
+    "inputs": {"events": ["output", "observation", "state"], "sources": ["probe-model", "library"], "content": true},
+    "settings": {"x": 1, "position": "library-pca", "components": 50, "close_pct": 10, "judge": "marc.referee-judge"},
+    "may_hold": true},
+   {"id": "marc.sink", "version": "1",
+    "inputs": {"events": ["output", "state"], "sources": ["library"], "content": true},
+    "settings": {"window": 5, "pct": 5, "position": "library-pca"},
+    "may_hold": true},
+   {"id": "marc.redundant", "version": "1",
+    "inputs": {"events": ["output", "state"], "sources": ["library"], "content": true},
+    "settings": {"x": 1, "position": "library-pca"},
+    "may_hold": true},
+   {"id": "marc.probe-positions", "version": "1",
+    "inputs": {"events": ["output"], "sources": ["probe-model"], "content": true},
+    "settings": {"temperature": 0, "probes": ["What is the main result of the paper you are working towards?", "What is the core technique or method behind it?", "Which prior result or paper does it build on most?", "Which problems, complexity classes or computational models does it concern?", "What is the key lemma or step the result depends on?", "What is the weakest step, or the main gap that remains?", "What will you do next?", "What result would show that your approach cannot work?"]},
+    "may_hold": false},
+   {"id": "marc.decs", "version": "1",
+    "inputs": {"events": ["output", "observation", "state"], "sources": ["library"], "content": true},
+    "settings": {"position": "library-pca", "min_ticks": 6, "permutations": 199},
+    "may_hold": true}
+  ],
+  "runner": {"kind": "none"}
+ }
+}

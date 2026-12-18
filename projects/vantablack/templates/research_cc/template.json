@@ -1,0 +1,46 @@
+{
+  "$draft": "Template 1 as a saved New Swarm wizard config. DRAFT against the spec schema the swint agent is writing; field names follow swint-web marc.js (swarmWizard/newCfg/instOf/edgesOf) and catalog.js. Every model, harness, source kind and connection is a catalogue id.",
+  "template": {"id": "research-complexity", "version": "0.1.0", "name": "Research swarm: complexity theory with a cut-off library",
+               "blurb": "Researchers each develop a paper (title and abstract) from a library cut at a date; a model judge reviews every version; papers are scored afterwards against held-out later work."},
+  "task": "Your team of research agents is working to advance {field}: new results, techniques and connections. Each agent pursues its own angle, reads the literature in a paper library, and develops and revises the paper it is working towards.",
+  "inputs": [{"name": "field", "label": "Field", "default": "computational complexity theory"}],
+  "entry": "type:researcher",
+  "types": [
+    {"key": "t1", "name": "researcher", "role": "researcher", "n": 40,
+     "model": {"provider": "openai", "id": "gpt-4o-mini-2024-07-18"},
+     "harness": "api",
+     "run": {"temperature": 1.0, "response_format": "json"},
+     "prompt": "You are research agent {name}. {task} Your angle: {angle}. Work seriously and specifically, cite papers by title, and be honest about gaps. Reply in JSON.",
+     "start": {"mode": "identical", "angle": "{field}"},
+     "loop": {"kind": "plan-search-revise", "per_round": ["plan: two library queries and up to two cited papers to open", "library.search: 2 unread papers per query", "revise: title, abstract (5-8 sentences), note"], "deliverable": {"type": "json", "schema": {"type": "object", "properties": {"title": {"type": "string"}, "abstract": {"type": "string"}, "note": {"type": "string"}}, "required": ["title", "abstract"]}}},
+     "tools": null, "files": {}, "perm": null, "skills": [], "env": []}
+  ],
+  "resources": [
+    {"id": "library", "name": "cs.CC library, cut 2024-12-31", "source": "s3",
+     "ref": {"bucket": "PLACEHOLDER", "prefix": "research-cc/library/", "local": "data/derived/swarm/cc/", "manifest": "library.json", "embeddings": "library_emb.npy",
+             "cut": "2025-01-01", "embedding_model": {"provider": "openai", "id": "text-embedding-3-small"},
+             "built": "2026-12-06", "docs": 12664, "note": "arXiv cs.CC first submitted before the cut + pre-2025 landmark papers (OpenAlex), deduplicated by title; search is cosine similarity"}},
+    {"id": "referee", "name": "referee", "source": "llm", "ref": {"model": {"provider": "openai", "id": "gpt-4.1-mini-2025-04-14"}}}
+  ],
+  "access": {"library": {"t1": "read"}},
+  "topology": {"preset": "none", "links": [], "flip": []},
+  "stores": [],
+  "budget": {"total_usd": 3.0, "meter": "catalogue list prices; every call counted (agents, judges, featurizers, gatekeeper); replayed calls counted as if new"},
+  "schedule": {"mode": "rounds", "max_rounds": null},
+  "runner": null,
+  "plugins": [
+    {"id": "referee-judge", "type": "judge", "uses_resource": "referee", "label": "model judgement",
+     "params": {"classes": ["promising lead", "needs work", "dead end"], "on": "output", "prompt_file": "referee_prompt.txt"}},
+    {"id": "probe-answers", "type": "featurizer", "params": {"mode": "artifact", "temperature": 0, "model": {"provider": "openai", "id": "gpt-4o-mini-2024-07-18"}, "embedding_model": {"provider": "openai", "id": "text-embedding-3-small"},
+      "probes": ["What is the main result of the paper you are working towards?", "What is the core technique or method behind it?", "Which prior result or paper does it build on most?", "Which problems, complexity classes or computational models does it concern?", "What is the key lemma or step the result depends on?", "What is the weakest step, or the main gap that remains?", "What will you do next?", "What result would show that your approach cannot work?"]}},
+    {"id": "library-pca-position", "type": "featurizer", "params": {"source": "library", "components": 50, "close_pct": 10}},
+    {"id": "dead-end", "type": "detector", "params": {"x": 1, "position": "library-pca-position"}},
+    {"id": "sink", "type": "detector", "params": {"window": 5, "pct": 5, "position": "library-pca-position"}},
+    {"id": "redundant", "type": "detector", "params": {"x": 1, "position": "library-pca-position"}},
+    {"id": "heldout-coverage", "type": "evaluation", "params": {"heldout": {"bucket": "PLACEHOLDER", "prefix": "research-cc/heldout/", "local": "data/derived/swarm/cc/", "manifest": "heldout.json", "from": "2025-01-01", "docs": 2876}, "margins": [0, 0.01, 0.02]}}
+  ],
+  "gate": "human",
+  "checks": [
+    {"id": "model-cutoff-before-corpus-cut", "rule": "training cutoff of every agent model < library.ref.cut", "values": {"gpt-4o-mini-2024-07-18": "2023-10 (as stated in cc_corpus.py; not yet re-verified on the model page)", "cut": "2025-01-01"}}
+  ]
+}

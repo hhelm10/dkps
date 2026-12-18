@@ -1,0 +1,62 @@
+{
+ "$draft": "Stand-in for the swint catalogue's price fields until the swint agent's catalogue fixes land; the replay reads prices from here, never from code constants. USD per 1M tokens, list (first-party) price. Read 2026-12-18 through a web fetch of the provider pages below.",
+ "models": [
+  {
+   "provider": "openai",
+   "id": "gpt-4o-mini-2024-07-18",
+   "inp": 0.15,
+   "out": 0.6,
+   "cached_inp": 0.075,
+   "source": "https://developers.openai.com/api/docs/models/gpt-4o-mini",
+   "quote": "Input | $0.15 | 1M tokens ... Output | $0.6 | 1M tokens",
+   "also": "https://developers.openai.com/api/docs/pricing (row: gpt-4o-mini | $0.15 | $0.60 | $0.075)",
+   "status": "deprecated on the model page"
+  },
+  {
+   "provider": "openai",
+   "id": "gpt-4.1-mini-2025-04-14",
+   "inp": 0.4,
+   "out": 1.6,
+   "cached_inp": 0.1,
+   "source": "https://developers.openai.com/api/docs/models/gpt-4.1-mini",
+   "quote": "Input | $0.4 | 1M tokens ... Output | $1.6 | 1M tokens",
+   "also": "https://developers.openai.com/api/docs/pricing (row: gpt-4.1-mini | $0.40 | $1.60 | $0.10)",
+   "status": "deprecated on the model page"
+  },
+  {
+   "provider": "openai",
+   "id": "text-embedding-3-small",
+   "inp": 0.02,
+   "out": null,
+   "source": "https://developers.openai.com/api/docs/models/text-embedding-3-small",
+   "quote": "Cost | $0.02 | 1M tokens"
+  },
+  {
+   "provider": "openrouter",
+   "id": "deepseek/deepseek-v4.1-flash",
+   "inp": null,
+   "out": null,
+   "per_provider": {
+    "cohere": {
+     "inp": 0.195,
+     "out": 0.66
+    }
+   },
+   "source": "https://openrouter.ai/deepseek/deepseek-v4.1-flash",
+   "quote": "Cohere: $0.195/M tokens input, $0.66/M tokens output",
+   "note": "OpenRouter prices differ by upstream provider; a swarm pinned to one provider must be metered at that provider's price. Unresolved: the code swarms (ale_run.PRICE) used 0.045 / 0.27 with provider pinned to cohere, and the recorded model id is deepseek-v4.1-flash-1017.",
+   "per_route": {
+    "wafer/us": {
+     "inp": 0.05,
+     "out": 0.48,
+     "cached_inp": 0.018,
+     "source": "https://openrouter.ai/api/v1/models/deepseek/deepseek-v4.1-flash/endpoints",
+     "quote": "\"tag\": \"wafer/us\", \"pricing\": {\"prompt\": \"0.00000005\", \"completion\": \"0.00000048\", \"input_cache_read\": \"0.000000018\"}",
+     "read": "2026-12-18",
+     "served_model": "deepseek/deepseek-v4.1-flash-20260910",
+     "quantization": "mxfp4"
+    }
+   }
+  }
+ ]
+}
