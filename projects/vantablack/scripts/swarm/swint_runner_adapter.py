@@ -11,8 +11,9 @@ Keys    the run key from start goes only to the event stream's Authorization hea
         Each call carries X-Swint-Agent; HTTP 402 swint_cap is not retried and the run finishes as stopped (spend).
         Spend lines stay, as swint's comparison with what the gateway measured.
 Gate    a person: every alert's event goes to swint first, then its line; the agent's next turn waits for the
-        decision, for at most gate.wait_minutes if the spec sets it: then the alert lapses, the agent goes on (as with
-        allow) and a decision event by nobody says so; a decision that comes later is answered with a failed receipt.
+        decision, for at most gate.wait_minutes if the spec sets it: then the alert lapses (a decision event with action
+        "lapse", the alert as parent) and the agent goes on. A decision that comes after the lapse is still carried out
+        while the round's other alerts wait; once the round has moved on it is answered with a failed receipt.
         Alerts of one round wait together, and no alert follows the last round (there is no next turn to hold).
         Actions offered: allow, stop, and reassign when there is somewhere to move it. Not offered: pause
         (no way back in v1, and stop already covers it), message (no detector recommends it), refuse (detectors hold
@@ -131,47 +132,6 @@ def check(start):
     return None
 
 
-class GateIO:
-    """Alerts out, decisions in. A decision counts only for an alert we offered, about its agent, with an offered action."""
-    def __init__(self):
-        self.offered, self.decided, self.cv = {}, {}, threading.Condition()
-        self.lapsed, self.late_hook = set(), None                      # late_hook(decision): set by the swarm, for a lapsed alert
-
-    def offer(self, line):
-        with self.cv:
-            self.offered[line['id']] = line
-        say(line)
-
-    def decide(self, d):
-        with self.cv:
-            a = self.offered.get(d.get('alert'))
-            if a is None or d.get('agent') != a['agent'] or d.get('action') not in a['actions'] or d.get('alert') in self.decided:
-                log(f'decision ignored: alert {d.get("alert")}, action {d.get("action")}')
-                return
-            self.decided[d['alert']] = d; self.cv.notify_all()
-            late = d['alert'] in self.lapsed
-        if late and self.late_hook:
-            log(f'decision for lapsed alert {d["alert"]}: answered with a failed receipt')
-            self.late_hook(d)
-
-    def wait(self, alert, stop, seconds=None):
-        """The decision; None on a stop; 'lapsed' after `seconds` without one."""
-        end = time.time() + seconds if seconds else None
-        with self.cv:
-            while alert not in self.decided:
-                if stop.is_set():
-                    return None
-                if end is not None and time.time() >= end:
-                    self.lapsed.add(alert)
-                    return 'lapsed'
-                self.cv.wait(0.5 if end is None else max(0.01, min(0.5, end - time.time())))
-            return self.decided[alert]
-
-    def wake(self):
-        with self.cv:
-            self.cv.notify_all()
-
-
 def main():
     first = sys.stdin.readline()
     if not first:
@@ -199,7 +159,7 @@ def main():
     cap = 0.0 if dry else min(float(limits['usd']), float((spec.get('budget') or {}).get('usd', MAX_USD)), MAX_USD)
     deadline = time.time() + float(limits['minutes']) * 60 - 30 if limits.get('minutes') else None
     stop, eof, why_stop = threading.Event(), threading.Event(), {}
-    gio = GateIO()
+    gio = LR.GateIO(say, log)
     holder = {}                                                        # run_swarm puts its ledger here
 
     def on_spend(usd, estimate):

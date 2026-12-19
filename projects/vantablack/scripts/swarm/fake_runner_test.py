@@ -133,6 +133,44 @@ def spec_for(n, rounds, mode='dry-run'):
     return s
 
 
+def gate_unit():
+    sys.path.insert(0, HERE)
+    import live_run
+    said, late, problems = [], [], []
+    g = live_run.GateIO(said.append); g.late_hook = late.append
+    stop = threading.Event()
+    A = dict(type='alert', id='A' * 26, agent='researcher-1', summary='a', actions=['allow', 'stop'])
+    B = dict(type='alert', id='B' * 26, agent='researcher-2', summary='b', actions=['allow', 'stop'])
+    g.offer(A); g.offer(B)
+    out = {}
+
+    def judge_a():
+        out['wait'] = g.wait(A['id'], stop, 0.3)
+        out['close'] = g.close(A['id'], stop)
+    th = threading.Thread(target=judge_a); th.start()
+    time.sleep(0.6)                                                    # A has lapsed; B still waits
+    g.decide(dict(type='decision', alert=A['id'], agent='researcher-1', action='stop', command='c1'))
+    time.sleep(0.2)
+    if 'close' in out:
+        problems.append('A closed while B still waited')
+    g.decide(dict(type='decision', alert=B['id'], agent='researcher-2', action='allow', command='c2'))
+    th.join(5)
+    if out.get('wait') != 'lapsed' or (out.get('close') or {}).get('action') != 'stop':
+        problems.append(f'a decision just after the lapse was not taken up: {out}')
+    if late:
+        problems.append('a decision taken up was also reported late')
+    # after the round moved on
+    C = dict(type='alert', id='C' * 26, agent='researcher-3', summary='c', actions=['allow'])
+    g.offer(C)
+    w = g.wait(C['id'], stop, 0.1); c = g.close(C['id'], stop)
+    g.decide(dict(type='decision', alert=C['id'], agent='researcher-3', action='allow', command='c3'))
+    if w != 'lapsed' or c is not None or len(late) != 1:
+        problems.append(f'a decision after the round moved on was not passed to late_hook: {w}, {c}, {len(late)}')
+    if said != [A, B, C]:
+        problems.append('alert lines not offered as given')
+    return dict(scenario='gate-unit-lapse-race', exit=0, seconds=0, lines={}, events=0, problems=problems)
+
+
 def live_checks(run, lines, r):
     """What only a live run does, checked on the events it sent and the files it left."""
     import numpy as np
@@ -428,7 +466,14 @@ def main():
             p.stdin.close()
     r, lines, ev = scenario('lapse-no-answers', st, late_answer, logdir, keep_events=True)
     dec = [e for e in ev if e['kind'] == 'annotation' and e['payload'].get('type') == 'decision']
-    r['lapsed_decisions'] = sum(e['payload'].get('reviewer') == 'lapsed' for e in dec)
+    alert_ids = {d['id'] for _, d in lines if d['type'] == 'alert'}
+    lap = [e for e in dec if e['payload'].get('reviewer') == 'lapsed']
+    r['lapsed_decisions'] = len(lap)
+    if any(e['payload'].get('action') != 'lapse' or e['parent_id'] not in alert_ids for e in lap):
+        r['problems'].append('a lapse not recorded as action "lapse" with its alert as parent')
+    r['receipts'] = sum(e['kind'] == 'action_receipt' for e in ev)
+    if r['receipts'] != 1:
+        r['problems'].append(f'{r["receipts"]} receipts: a lapse must have none (only the late decision gets a failed one)')
     r['late_failed_receipts'] = sum(e['kind'] == 'action_receipt' and e['payload'].get('status') == 'failed' and 'lapsed' in e['payload'].get('reason', '') for e in ev)
     r['final_state'] = next((e['payload'].get('state') for e in reversed(ev) if e['kind'] == 'state' and e['agent_id'] is None), None)
     if r['final_state'] != 'finished':
@@ -438,6 +483,10 @@ def main():
     if r['late_failed_receipts'] != 1:
         r['problems'].append('the late decision was not answered with one failed receipt')
     reports.append(r)
+
+    # 3g. GateIO itself: a decision that comes after its alert lapsed, while another alert of the round still waits, is
+    #     carried out; one that comes after the round moved on goes to late_hook (a failed receipt)
+    reports.append(gate_unit())
 
     # 4. refusals: 9 researchers; a live run without model keys (no call can happen); 21 rounds
     for label, st, ex in (('refuse-n9', base('n9', n=9), None), ('refuse-live-no-gateway', base('live', mode='live', usd=0.1), None),

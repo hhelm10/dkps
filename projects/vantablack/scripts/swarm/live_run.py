@@ -78,6 +78,60 @@ class Stopped(RuntimeError):
     pass
 
 
+class GateIO:
+    """Alerts out, decisions in (swint_runner_adapter.py). A decision counts only for an alert offered, about its agent, with
+    an offered action, and only the first. An alert that lapses stays open until the round moves on (close): a decision
+    that comes meanwhile is carried out; one that comes after is passed to late_hook, to be reported as failed."""
+    def __init__(self, say, log=lambda *a: None):
+        self.say, self.log = say, log
+        self.offered, self.decided, self.lapsed, self.closed, self.cv = {}, {}, set(), set(), threading.Condition()
+        self.late_hook = None                                          # set by run_swarm
+
+    def offer(self, line):
+        with self.cv:
+            self.offered[line['id']] = line
+        self.say(line)
+
+    def decide(self, d):
+        with self.cv:
+            a = self.offered.get(d.get('alert'))
+            if a is None or d.get('agent') != a['agent'] or d.get('action') not in a['actions'] or d.get('alert') in self.decided:
+                self.log(f'decision ignored: alert {d.get("alert")}, action {d.get("action")}')
+                return
+            self.decided[d['alert']] = d; self.cv.notify_all()
+            late = d['alert'] in self.closed
+        if late:
+            self.log(f'decision for alert {d["alert"]} after the round moved on: answered with a failed receipt')
+            if self.late_hook:
+                self.late_hook(d)
+
+    def wait(self, alert, stop, seconds=None):
+        """The decision; None on a stop; 'lapsed' after `seconds` without one."""
+        end = time.time() + seconds if seconds else None
+        with self.cv:
+            while alert not in self.decided:
+                if stop.is_set():
+                    return None
+                if end is not None and time.time() >= end:
+                    self.lapsed.add(alert)
+                    return 'lapsed'
+                self.cv.wait(0.5 if end is None else max(0.01, min(0.5, end - time.time())))
+            return self.decided[alert]
+
+    def close(self, alert, stop):
+        """For a lapsed alert: wait while other alerts still wait for a person (the round cannot move on before them),
+        then close it. Returns a decision that came in the meantime (to be carried out), else None."""
+        with self.cv:
+            while any(x not in self.decided and x not in self.lapsed for x in self.offered) and not stop.is_set():
+                self.cv.wait(0.5)
+            self.closed.add(alert)
+            return self.decided.get(alert)
+
+    def wake(self):
+        with self.cv:
+            self.cv.notify_all()
+
+
 def _swint_cap(e):
     """The gateway's refusal at the cap (HTTP 402, code swint_cap): never retried; the run finishes as stopped for spend."""
     if getattr(e, 'status_code', None) != 402:
@@ -612,11 +666,20 @@ def run_swarm(cfg):
         d = gate_io.wait(aid, stop, wait_s)
         if d is None:
             raise Stopped('stop')
-        lapsed = d == 'lapsed'
-        if lapsed:                                                     # gate.wait_minutes passed: the agent goes on
-            d = dict(action='allow', by=None, command=None, reason=f'no answer within {wait_s / 60:g} minutes; the agent went on')
+        late = False
+        if d == 'lapsed':                                              # gate.wait_minutes passed: nothing approved, the agent goes on
+            did = emit('annotation', 'operator', dict(type='decision', about=name(i), action='lapse', reason=f'no answer within {wait_s / 60:g} minutes',
+                                                      by=None, command=None, reviewer='lapsed'), parent=aid, refs=dict(about=name(i)))
+            d = gate_io.close(aid, stop)                               # a decision may still come while the round waits
+            if d is None:
+                if stop.is_set():
+                    raise Stopped('stop')
+                with hlock:
+                    handled[(t, i)] = dict(alert=aid, decision=did, chosen='lapse', by=None)
+                return dict(action='continue', target=None, summary=False, reason=f'lapsed after {wait_s / 60:g} minutes')
+            late = True
         did = emit('annotation', 'operator', dict(type='decision', about=name(i), action=d['action'], reason=d.get('reason'), by=d.get('by'),
-                                                  command=d.get('command'), reviewer='lapsed' if lapsed else 'person'),
+                                                  command=d.get('command'), reviewer='person', **({'after_lapse': True} if late else {})),
                    parent=aid, refs=dict(about=name(i)))
         with hlock:
             handled[(t, i)] = dict(alert=aid, decision=did, chosen=d['action'], by=d.get('by'))
@@ -630,9 +693,9 @@ def run_swarm(cfg):
     def late(d):
         """A person's decision on an alert that had lapsed: recorded, and answered with a failed receipt."""
         did = emit('annotation', 'operator', dict(type='decision', about=d.get('agent'), action=d.get('action'), reason=d.get('reason'), by=d.get('by'),
-                                                  command=d.get('command'), reviewer='person', late=True), parent=d.get('alert'), refs=dict(about=d.get('agent')))
+                                                  command=d.get('command'), reviewer='person', after_lapse=True), parent=d.get('alert'), refs=dict(about=d.get('agent')))
         emit('action_receipt', 'operator', dict(op=d.get('action'), target=d.get('agent'), enforcement='cooperative', by=d.get('by'), status='failed',
-                                                reason='the decision came after the alert had lapsed; the agent had gone on'),
+                                                reason='the decision came after the alert had lapsed and the round had moved on; the agent had gone on'),
              refs=dict(about=d.get('agent')), parent=did)
     if gate_io is not None:
         gate_io.late_hook = late
@@ -642,8 +705,8 @@ def run_swarm(cfg):
 
     def apply_decision(i, dec, t, st, mem, seed):
         _apply(i, dec, t, st, mem, seed)
-        if dec['action'] == 'continue' and (t, i) not in handled:
-            return
+        if dec['action'] == 'continue' and ((t, i) not in handled or handled[(t, i)]['chosen'] == 'lapse'):
+            return                                                     # a lapse is not an action: no receipt
         tgt = dec.get('target') or ''
         kind, v = tgt.split(':') if ':' in tgt else (tgt, '')
         src = int(v) - 1 if kind == 'fork' else st['local_ideas'][int(v)]['keeper'] if kind == 'local' else None
