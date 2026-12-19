@@ -722,8 +722,8 @@ def run_swarm(cfg):
             extra = {}
             if hd and hd['chosen'] != op:                              # the swarm could not do what the person chose
                 extra = dict(status='failed', reason=f'could not {hd["chosen"]}: {dec.get("reason", "")}'[:500])
-            rid = emit('action_receipt', 'operator', dict(op=hd['chosen'] if hd else op, target=name(i), choice=tgt or None, enforcement='cooperative',
-                                                          by=hd['by'] if hd else 'model reviewer', reason=dec.get('reason', ''), **extra),
+            rid = emit('action_receipt', 'operator', {**dict(op=hd['chosen'] if hd else op, target=name(i), choice=tgt or None, enforcement='cooperative',
+                                                             by=hd['by'] if hd else 'model reviewer', reason=dec.get('reason', '')), **extra},
                        refs=dict(about=name(i)), parent=decision_id,
                        edge=(name(src), name(i), 'forks', f'fork:{kind}') if src is not None and src != i and not extra else None)
             if dec['action'] != 'continue':
