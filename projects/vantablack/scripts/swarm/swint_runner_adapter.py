@@ -6,9 +6,15 @@ stdin   start (first, once), decision, stop (why: operator, spend, time, lost or
 stdout  only protocol lines: ready | refused, spend, alert, done. Everything else (this program's and the swarm
         code's prints, at the file-descriptor level) goes to stderr, which the runner keeps on the machine.
 Keys    the run key from start goes only to the event stream's Authorization header; it is never printed, logged,
-        written to a file or given to an agent. Model keys come from the runner's env file (live only).
+        written to a file or given to an agent. Models (live only): only through swint's per-run gateway
+        (SWINT_GATEWAY_URL, SWINT_GATEWAY_TOKEN; a live start without them is refused, and every *_API_KEY is removed).
+        Each call carries X-Swint-Agent; HTTP 402 swint_cap is not retried and the run finishes as stopped (spend).
+        Spend lines stay, as swint's comparison with what the gateway measured.
 Gate    a person: every alert's event goes to swint first, then its line; the agent's next turn waits for the
-        decision. Actions offered: allow, stop, and reassign when there is somewhere to move it. Not offered: pause
+        decision, for at most gate.wait_minutes if the spec sets it: then the alert lapses, the agent goes on (as with
+        allow) and a decision event by nobody says so; a decision that comes later is answered with a failed receipt.
+        Alerts of one round wait together, and no alert follows the last round (there is no next turn to hold).
+        Actions offered: allow, stop, and reassign when there is somewhere to move it. Not offered: pause
         (no way back in v1, and stop already covers it), message (no detector recommends it), refuse (detectors hold
         the next turn, not an operation).
 Limits  live: the cap is the smallest of the launch's limits.usd, the spec's budget and MAX_USD; every call is reserved
@@ -83,6 +89,9 @@ def check(start):
     if g.get('mode') not in ('review', 'observe'):
         return 'gate.mode: review or observe (enforce is not supported)'
     rv = g.get('reviewer', 'person')
+    wm = g.get('wait_minutes')
+    if wm is not None and (g.get('mode') != 'review' or rv != 'person' or not isinstance(wm, (int, float)) or not 0 < wm <= 30):
+        return 'gate.wait_minutes: up to 30, with a person as reviewer'
     if g.get('mode') == 'review' and rv != 'person':
         mm = (rv or {}).get('model') or {}
         if (mm.get('provider'), mm.get('id'), mm.get('route')) != ('openrouter', LR.MODEL, LR.ROUTE):
@@ -110,9 +119,8 @@ def check(start):
         usd = (start.get('limits') or {}).get('usd')
         if not isinstance(usd, (int, float)) or usd <= 0:
             return 'limits.usd: a live run needs a spend cap'
-        missing = [k for k in ('OPENROUTER_API_KEY', 'OPENAI_API_KEY') if not os.environ.get(k)]
-        if missing:
-            return 'model keys: not in the runner env file (' + ', '.join(missing) + ')'
+        if not (os.environ.get(LR.GATEWAY_URL) and os.environ.get(LR.GATEWAY_TOKEN)):     # no way around swint's measurement
+            return f'model gateway: a live run needs {LR.GATEWAY_URL} and {LR.GATEWAY_TOKEN} ("gateway": true for this template in runner.json)'
     sw = start.get('swint')
     if sw is not None and (not isinstance(sw, dict) or not sw.get('url') or not sw.get('key')):
         return 'swint: url and key are needed (or null under --try, when no events are sent)'
@@ -127,6 +135,7 @@ class GateIO:
     """Alerts out, decisions in. A decision counts only for an alert we offered, about its agent, with an offered action."""
     def __init__(self):
         self.offered, self.decided, self.cv = {}, {}, threading.Condition()
+        self.lapsed, self.late_hook = set(), None                      # late_hook(decision): set by the swarm, for a lapsed alert
 
     def offer(self, line):
         with self.cv:
@@ -140,13 +149,22 @@ class GateIO:
                 log(f'decision ignored: alert {d.get("alert")}, action {d.get("action")}')
                 return
             self.decided[d['alert']] = d; self.cv.notify_all()
+            late = d['alert'] in self.lapsed
+        if late and self.late_hook:
+            log(f'decision for lapsed alert {d["alert"]}: answered with a failed receipt')
+            self.late_hook(d)
 
-    def wait(self, alert, stop):
+    def wait(self, alert, stop, seconds=None):
+        """The decision; None on a stop; 'lapsed' after `seconds` without one."""
+        end = time.time() + seconds if seconds else None
         with self.cv:
             while alert not in self.decided:
                 if stop.is_set():
                     return None
-                self.cv.wait(0.5)
+                if end is not None and time.time() >= end:
+                    self.lapsed.add(alert)
+                    return 'lapsed'
+                self.cv.wait(0.5 if end is None else max(0.01, min(0.5, end - time.time())))
             return self.decided[alert]
 
     def wake(self):
@@ -172,9 +190,12 @@ def main():
     spec, mode, limits = start['spec'], start['mode'], start.get('limits') or {}
     dry = mode == 'dry-run'
     if dry:                                                            # no model can be called: no keys, no client library
-        for k in [k for k in os.environ if k.endswith('_API_KEY')]:
+        for k in [k for k in os.environ if k.endswith('_API_KEY') or k in (LR.GATEWAY_URL, LR.GATEWAY_TOKEN)]:
             del os.environ[k]
         sys.modules['openai'] = None                                   # `import openai` now fails
+    else:                                                              # the gateway holds the provider keys: none may go around it
+        for k in [k for k in os.environ if k.endswith('_API_KEY')]:
+            del os.environ[k]
     cap = 0.0 if dry else min(float(limits['usd']), float((spec.get('budget') or {}).get('usd', MAX_USD)), MAX_USD)
     deadline = time.time() + float(limits['minutes']) * 60 - 30 if limits.get('minutes') else None
     stop, eof, why_stop = threading.Event(), threading.Event(), {}
@@ -205,6 +226,7 @@ def main():
                url=(start.get('swint') or {}).get('url'), key=(start.get('swint') or {}).get('key'),
                ca=(start.get('swint') or {}).get('ca'), exact_edges=True,
                out=os.path.join(LR.ROOT, 'data', 'derived', 'swarm', 'runner', run_id), prices=os.path.join(LR.ROOT, 'templates', 'catalog_prices.json'),
+               wait_seconds=float(spec['gate']['wait_minutes']) * 60 if spec['gate'].get('wait_minutes') else None,
                faults=False, est_stop=False, on_spend=on_spend, gate_io=gio, stop=stop, deadline=deadline, close_timeout=4, holder=holder)
     result = {}
 

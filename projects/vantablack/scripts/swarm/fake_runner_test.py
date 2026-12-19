@@ -71,7 +71,8 @@ class Provider(http.server.ThreadingHTTPServer):
         sys.path.insert(0, HERE)
         import live_run
         self.stub, self.emb, self.hang_at, self.n, self.hanging, self.lock = live_run._stub_chat, live_run._stub_embedding, hang_at, 0, threading.Event(), threading.Lock()
-        self.cost = 0.0
+        self.cost, self.token, self.bad_auth, self.calls = 0.0, 'gw_test_' + secrets.token_hex(12), 0, __import__('collections').Counter()
+        self.cap_after, self.after_cap, self.no_agent, self.fields, self.lock2 = None, 0, 0, __import__('collections').Counter(), threading.Lock()
         super().__init__(('127.0.0.1', 0), ProviderHandler)
 
 
@@ -79,16 +80,35 @@ class ProviderHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         srv = self.server
         body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))))
+        if self.headers.get('Authorization') != f'Bearer {srv.token}' or self.path not in ('/openrouter/v1/chat/completions', '/openai/v1/embeddings'):
+            srv.bad_auth += 1; self.send_response(401); self.end_headers(); return
+        with srv.lock2:
+            srv.calls[self.path] += 1
+            if not self.headers.get('X-Swint-Agent'):
+                srv.no_agent += 1
+            for f in body:
+                srv.fields[f'{self.path.split("/")[1]}:{f}'] += 1
+            capped = srv.cap_after is not None and sum(srv.calls.values()) > srv.cap_after
+            if capped and sum(srv.calls.values()) > srv.cap_after + 64:
+                srv.after_cap += 1                                     # more than the calls already under way: retries
+        if capped:
+            data = json.dumps(dict(error=dict(message='the run reached its cap', code='swint_cap'), code='swint_cap')).encode()
+            self.send_response(402); self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(data)))
+            self.end_headers(); self.wfile.write(data); return
         if self.path.endswith('/embeddings'):
             xs = body['input'] if isinstance(body['input'], list) else [body['input']]
             out = dict(object='list', model=body['model'], data=[dict(object='embedding', index=k, embedding=srv.emb(str(x)).tolist()) for k, x in enumerate(xs)],
                        usage=dict(prompt_tokens=10 * len(xs), total_tokens=10 * len(xs)))
+            with srv.lock2:
+                srv.cost += 10 * len(xs) * 0.02 / 1e6
         else:
             with srv.lock:
                 srv.n += 1; n = srv.n
             if n == srv.hang_at:
                 srv.hanging.set(); time.sleep(40)
             content = json.dumps(srv.stub(body['messages'], body.get('seed')))
+            with srv.lock2:
+                srv.cost += 0.00001
             out = dict(id=f'fake-{n}', object='chat.completion', created=int(time.time()), model=body['model'], provider='FakeHost',
                        choices=[dict(index=0, message=dict(role='assistant', content=content), finish_reason='stop')],
                        usage=dict(prompt_tokens=100, completion_tokens=50, total_tokens=150, cost=0.00001))
@@ -113,7 +133,52 @@ def spec_for(n, rounds, mode='dry-run'):
     return s
 
 
-def scenario(label, start, act, logdir, env_extra=None, tls=None, watch=None):
+def live_checks(run, lines, r):
+    """What only a live run does, checked on the events it sent and the files it left."""
+    import numpy as np
+    sys.path.insert(0, HERE)
+    import live_run
+    bad, folder = [], os.path.join(ROOT, 'data', 'derived', 'swarm', 'runner', run)
+    ev = [json.loads(x) for x in open(os.path.join(folder, 'events.jsonl')) if '"edge"' not in x[:10]]
+    k = lambda kind, **w: [e for e in ev if e.get('kind') == kind and all(e['payload'].get(a) == b for a, b in w.items())]
+    frames, pos = k('observation', feature='position-frame'), k('observation', feature='position')
+    alerts = [e for e in k('annotation', type='alert') if e['payload'].get('waits') == 'person']
+    emb, chats = k('model_call', purpose='embedding'), [e for e in k('model_call') if e['payload'].get('purpose') != 'embedding']
+    r['live'] = dict(frames=len(frames), positions=len(pos), alerts=len(alerts), severities=sorted({a['payload'].get('severity') for a in alerts}),
+                     embedding_calls=len(emb), chat_calls=len(chats), memory_read=len(k('memory_read')), memory_write=len(k('memory_write')))
+    if len(frames) != 1 or frames[0]['payload'].get('axes') != live_run.FRAME_AXES:
+        bad.append('not exactly one position-frame with the approved axes')
+    if not pos or any(len(e['payload'].get('position') or []) != 3 or e['payload'].get('axes') != live_run.FRAME_AXES
+                      or e['payload'].get('space') != live_run.SPACE or e['payload'].get('plugin') != 'marc.paper-positions' for e in pos):
+        bad.append('position observations missing, or without a 3-number position on the library frame')
+    if not alerts or any(a['payload'].get('severity') not in ('watch', 'warning', 'alarm') for a in alerts):
+        bad.append('alerts missing, or one without a severity')
+    if not emb or any(e['payload'].get('provider') != 'openai' or not e['payload'].get('served_model') for e in emb):
+        bad.append('no embedding calls, or one without provider/served_model')
+    if any(e['payload'].get('provider') != 'openrouter' or not e['payload'].get('served_model') or e['payload'].get('cost_source') != 'provider' for e in chats):
+        bad.append('a chat call without openrouter, served_model or the provider cost')
+    if not k('memory_read') or any(e['payload'].get('store') not in ('leads', 'dead-ends', 'reports') or e['payload'].get('version') != '1' for e in k('memory_read')):
+        bad.append('store reads missing, or not memory_read with store and version')
+    if any(e['agent_id'] != 'referee' for e in k('memory_write')):
+        bad.append('a memory_write by someone other than the referee (a read sent as a write?)')
+    if any(e['kind'] == 'tool_call' and e['payload'].get('tool') != 'library.search' for e in ev):
+        bad.append('a tool call other than library.search (store reads must be memory_read only)')
+    q = os.path.join(folder, 'query_emb.npz')
+    if not os.path.exists(q):
+        bad.append('embeddings not saved (query_emb.npz)')
+    else:
+        z = np.load(q); r['live']['saved_embeddings'] = sum(len(z[f]) for f in z.files)
+        if not r['live']['saved_embeddings']:
+            bad.append('query_emb.npz is empty')
+    spent = sum(d['usd'] for _, d in lines if d['type'] == 'spend')
+    cost = sum(e['payload']['cost_usd'] for e in k('model_call'))
+    r['live'].update(spend_lines_usd=round(spent, 8), model_call_cost_usd=round(cost, 8))
+    if abs(spent - cost) > 1e-6 * max(1, len(lines)):
+        bad.append(f'spend lines (${spent:.6f}) differ from the cost of the calls (${cost:.6f})')
+    return bad
+
+
+def scenario(label, start, act, logdir, env_extra=None, tls=None, watch=None, keep_events=False):
     """act(line, send) reacts to each stdout line; returns a report. start['swint'] None: no server (as under --try)."""
     key = start['swint']['key'] if start['swint'] else 'no-key-under-try'
     srv = Ingest(key, tls[:2] if tls else None); threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -187,7 +252,7 @@ def scenario(label, start, act, logdir, env_extra=None, tls=None, watch=None):
     alerts = {d['id'] for _, d in lines if d.get('type') == 'alert'}
     decisions = [e for e in events if e['kind'] == 'annotation' and e['payload'].get('type') == 'decision' and e['parent_id'] in alerts]
     for e in decisions:
-        if not e['payload'].get('command'):
+        if not e['payload'].get('command') and e['payload'].get('reviewer') != 'lapsed':
             problems.append('decision event without command')
     receipts = [e for e in events if e['kind'] == 'action_receipt' and e['parent_id'] in {x['id'] for x in decisions}]
     orphans = [e for e in events if e['kind'] == 'action_receipt' and (e['parent_id'] is None or e['parent_id'] not in by_id)]
@@ -206,7 +271,7 @@ def scenario(label, start, act, logdir, env_extra=None, tls=None, watch=None):
                 events=len(events), exact_edges=sum(len(b.get('exact_edges', [])) for b in srv.bodies),
                 kinds=dict(sorted(__import__('collections').Counter(e['kind'] for e in events).items())),
                 decision_events=len(decisions), receipts_after_decisions=len(receipts), bad_auth=srv.bad_auth,
-                mode=next((b['run'].get('mode') for b in srv.bodies), None), problems=problems), lines
+                mode=next((b['run'].get('mode') for b in srv.bodies), None), problems=problems), lines, *((events,) if keep_events else ())
 
 
 def main():
@@ -290,11 +355,13 @@ def main():
     # 3d. live mode against the local fake provider (no real provider is reachable: fake keys, local URL): the runner
     #     stops while a call hangs; the abandoned call must come as a spend line with "estimate": true before done
     prov = Provider(hang_at=12); threading.Thread(target=prov.serve_forever, daemon=True).start()
-    env = dict(OPENROUTER_API_KEY='fake-not-a-key', OPENAI_API_KEY='fake-not-a-key', T1_TEST_PROVIDER_URL=f'http://127.0.0.1:{prov.server_address[1]}')
+    gw = lambda pv: dict(SWINT_GATEWAY_URL=f'http://127.0.0.1:{pv.server_address[1]}', SWINT_GATEWAY_TOKEN=pv.token,
+                         OPENROUTER_API_KEY='fake-must-not-be-used', OPENAI_API_KEY='fake-must-not-be-used')
+    env = gw(prov)
 
     def stop_while_hanging(send):
         prov.hanging.wait(120); marks['stop3'] = time.time(); send(dict(type='stop', why='operator'))
-    r, lines = scenario('live-fake-provider-stop-midcall', base('live2', mode='live', rounds=3, usd=0.5), close_on_end, logdir, env_extra=env,
+    r, lines = scenario('live-fake-gateway-stop-midcall', base('live2', mode='live', rounds=3, usd=0.5), close_on_end, logdir, env_extra=env,
                         watch=stop_while_hanging)
     after = [d for t_, d in lines if marks.get('stop3') and d['type'] == 'spend' and d.get('estimate')]
     order = [d['type'] for _, d in lines]
@@ -308,10 +375,75 @@ def main():
         r['problems'].append('no done, or a spend line after done')
     reports.append(r)
 
+    # 3e. a whole live run against the fake provider, a person answering every alert: the live-only paths (positions from
+    #     embedding calls, the position frame, severity, memory_read, saved embeddings, spend lines) in one run
+    prov2 = Provider(hang_at=-1); threading.Thread(target=prov2.serve_forever, daemon=True).start()
+    st = base('live3', mode='live', usd=0.5)
+    r, lines = scenario('live-fake-gateway-full', st, answer, logdir, env_extra=gw(prov2))
+    r['problems'] += live_checks(st['run'], lines, r)
+    r['gateway_calls'], r['gateway_bad_auth'], r['fields_sent'] = dict(prov2.calls), prov2.bad_auth, sorted(prov2.fields)
+    r['gateway_measured_usd'] = round(prov2.cost, 8)
+    if prov2.bad_auth or not prov2.calls:
+        r['problems'].append('calls did not reach the gateway paths with its token')
+    if prov2.no_agent:
+        r['problems'].append(f'{prov2.no_agent} calls without X-Swint-Agent')
+    sp = r['live']['spend_lines_usd']
+    if abs(sp - prov2.cost) > 0.01 and abs(sp - prov2.cost) > 0.05 * prov2.cost:
+        r['problems'].append('spend lines differ from what the gateway measured by more than a cent and 5%')
+    for f in [os.path.join(logdir, 'live-fake-gateway-full.stderr.log')] + glob.glob(os.path.join(ROOT, 'data', 'derived', 'swarm', 'runner', st['run'], '*')):
+        if os.path.isfile(f) and prov2.token in open(f, errors='ignore').read():
+            r['problems'].append(f'the gateway token in {os.path.basename(f)}')
+    if any(prov2.token in json.dumps(d) for _, d in lines):
+        r['problems'].append('the gateway token on stdout')
+    reports.append(r)
+
+    # 3e2. the gateway refuses with 402 swint_cap after 20 calls: no retries, the run finishes as stopped (spend), done, exit 0
+    prov3 = Provider(hang_at=-1); prov3.cap_after = 20; threading.Thread(target=prov3.serve_forever, daemon=True).start()
+    st = base('cap', mode='live', usd=0.5)
+    r, lines, ev = scenario('live-fake-gateway-swint-cap', st, answer, logdir, env_extra=gw(prov3), keep_events=True)
+    r['final'] = next((e['payload'] for e in reversed(ev) if e['kind'] == 'state' and e['agent_id'] is None), None)
+    r['calls_after_cap_beyond_in_flight'] = prov3.after_cap
+    if not r['final'] or r['final'].get('state') != 'stopped' or r['final'].get('why') != 'spend':
+        r['problems'].append(f'not stopped for spend: {r["final"]}')
+    if prov3.after_cap:
+        r['problems'].append('calls went on after swint_cap')
+    if r['exit'] != 0 or not any(d['type'] == 'done' for _, d in lines):
+        r['problems'].append('no clean finish (done, exit 0)')
+    reports.append(r)
+
+    # 3f. nobody answers: with a short gate.wait_minutes every alert lapses and the run finishes; one decision sent after
+    #     its alert lapsed is answered with a failed receipt
+    st = base('lapse', rounds=3); st['spec']['gate']['wait_minutes'] = 0.05
+    lapsed = {}
+
+    def late_answer(d, send, p):
+        if d['type'] == 'alert' and 'late' not in lapsed:
+            lapsed['late'] = d
+
+            def later(d=d):
+                time.sleep(5)
+                send(dict(type='decision', command='cmd-late', alert=d['id'], action='allow', agent=d['agent'], text=None, by='test operator', reason='late'))
+            threading.Thread(target=later, daemon=True).start()
+        if d['type'] in ('done', 'refused'):
+            p.stdin.close()
+    r, lines, ev = scenario('lapse-no-answers', st, late_answer, logdir, keep_events=True)
+    dec = [e for e in ev if e['kind'] == 'annotation' and e['payload'].get('type') == 'decision']
+    r['lapsed_decisions'] = sum(e['payload'].get('reviewer') == 'lapsed' for e in dec)
+    r['late_failed_receipts'] = sum(e['kind'] == 'action_receipt' and e['payload'].get('status') == 'failed' and 'lapsed' in e['payload'].get('reason', '') for e in ev)
+    r['final_state'] = next((e['payload'].get('state') for e in reversed(ev) if e['kind'] == 'state' and e['agent_id'] is None), None)
+    if r['final_state'] != 'finished':
+        r['problems'].append(f'did not finish: {r["final_state"]}')
+    if not r['lapsed_decisions'] or r['lapsed_decisions'] != sum(1 for _, d in lines if d['type'] == 'alert'):
+        r['problems'].append('not every unanswered alert lapsed into a decision event')
+    if r['late_failed_receipts'] != 1:
+        r['problems'].append('the late decision was not answered with one failed receipt')
+    reports.append(r)
+
     # 4. refusals: 9 researchers; a live run without model keys (no call can happen); 21 rounds
-    for label, st in (('refuse-n9', base('n9', n=9)), ('refuse-live-no-keys', base('live', mode='live', usd=0.1)),
-                      ('refuse-rounds21', base('r21', rounds=21))):
-        r, lines = scenario(label, st, close_on_end, logdir)
+    for label, st, ex in (('refuse-n9', base('n9', n=9), None), ('refuse-live-no-gateway', base('live', mode='live', usd=0.1), None),
+                          ('refuse-live-keys-but-no-gateway', base('live2k', mode='live', usd=0.1), dict(OPENROUTER_API_KEY='fake', OPENAI_API_KEY='fake')),
+                          ('refuse-rounds21', base('r21', rounds=21), None)):
+        r, lines = scenario(label, st, close_on_end, logdir, env_extra=ex)
         r['refused_why'] = next((d.get('why') for _, d in lines if d['type'] == 'refused'), None)
         if r['refused_why'] is None:
             r['problems'].append('not refused')

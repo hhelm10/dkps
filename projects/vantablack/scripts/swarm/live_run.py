@@ -56,6 +56,7 @@ SPACE = 'library-pca-50'
 FRAME_AXES = ['quantum computing vs. comm. complexity', 'comm. protocols vs. Boolean functions',
               'proofs and queries vs. many-body physics']         # PC1-PC3 of the library slice; see swint_send_frame.py
 MAX_TOK = dict(plan=400, work=1500, judge=600, probe=1200, gate=800)
+GATEWAY_URL, GATEWAY_TOKEN = 'SWINT_GATEWAY_URL', 'SWINT_GATEWAY_TOKEN'   # swint's per-run model gateway (swint docs/design-gateway.md)
 EST_PER_AGENT_ROUND = 0.00075          # measured on the 2-agent live check (DeepSeek writes longer than gpt-4o-mini), plus growth of global memory
 STOP_FACTOR = 1.25
 FAULT_ROUND = 5                         # 0-based: faults act from round 6
@@ -75,6 +76,15 @@ class BudgetCap(RuntimeError):
 
 class Stopped(RuntimeError):
     pass
+
+
+def _swint_cap(e):
+    """The gateway's refusal at the cap (HTTP 402, code swint_cap): never retried; the run finishes as stopped for spend."""
+    if getattr(e, 'status_code', None) != 402:
+        return False
+    body = getattr(e, 'body', None)
+    code = (body.get('code') or (body.get('error') or {}).get('code')) if isinstance(body, dict) else None
+    return code == 'swint_cap' or 'swint_cap' in str(e)
 
 
 class Ledger:
@@ -229,6 +239,27 @@ def _stub_chat(messages, seed):
     return {}
 
 
+def model_clients(OpenAI, env=None):
+    """(chat client, embedding client). With swint's gateway in the environment (GATEWAY_URL and GATEWAY_TOKEN): chat to
+    $URL/openrouter/v1, embeddings to $URL/openai/v1, the token as the key, and nothing else is used; otherwise (the CLI
+    only) OpenRouter and OpenAI with the keys in the environment. Base address and key are always passed explicitly, so no
+    OPENAI_* default and no .env file is ever read."""
+    env = os.environ if env is None else env
+    gw = env.get(GATEWAY_URL)
+    if gw:
+        u = urllib.parse.urlsplit(gw)
+        if not (u.scheme == 'https' or (u.scheme == 'http' and u.hostname in ('127.0.0.1', 'localhost', '::1'))):
+            raise ValueError(f'{GATEWAY_URL} must be https, or http on this machine')
+        tok = env.get(GATEWAY_TOKEN)
+        if not tok:
+            raise ValueError(f'{GATEWAY_URL} is set but {GATEWAY_TOKEN} is not')
+        gw = gw.rstrip('/')
+        return (OpenAI(base_url=gw + '/openrouter/v1', api_key=tok, timeout=120.0, max_retries=0),
+                OpenAI(base_url=gw + '/openai/v1', api_key=tok, timeout=60.0, max_retries=0))
+    return (OpenAI(base_url='https://openrouter.ai/api/v1', api_key=env['OPENROUTER_API_KEY'], timeout=120.0, max_retries=0),
+            OpenAI(base_url='https://api.openai.com/v1', api_key=env['OPENAI_API_KEY'], timeout=60.0, max_retries=0))
+
+
 def _stub_embedding(text, dim=1536):
     v = np.random.default_rng(int(hashlib.sha1(text.encode()).hexdigest()[:16], 16)).standard_normal(dim).astype(np.float32)
     return v / np.linalg.norm(v)
@@ -321,11 +352,11 @@ def run_swarm(cfg):
     # ---- model calls: OpenRouter, pinned route, reserved before the call (live); a stub (dry run)
     if not dry:
         from openai import OpenAI
-        test = os.environ.get('T1_TEST_PROVIDER_URL')                 # the fake runner's local stand-in for both providers
-        if test and urllib.parse.urlsplit(test).hostname != '127.0.0.1':
-            raise ValueError('T1_TEST_PROVIDER_URL must be a local address')
-        orc = OpenAI(base_url=test or 'https://openrouter.ai/api/v1', api_key=os.environ['OPENROUTER_API_KEY'], timeout=120.0, max_retries=0)
-        _oa = OpenAI(base_url=test or None, timeout=60.0, max_retries=0)
+        orc, _oa = model_clients(OpenAI)
+
+    def _no_tools(*a, **k):
+        raise RuntimeError('chat_tools is not part of template 1')     # every model call goes through chat() below
+    P.chat_tools = _no_tools
 
     def chat(messages, seed, model=MODEL, temp=None):
         phase = getattr(ctx, 'phase', 'work'); who = getattr(ctx, 'who', 'unknown')
@@ -350,7 +381,7 @@ def run_swarm(cfg):
             usd, known = worst, False
             try:
                 t0 = time.time()
-                r = orc.chat.completions.create(**req, max_tokens=mx, extra_body=dict(
+                r = orc.chat.completions.create(**req, max_tokens=mx, extra_headers={'X-Swint-Agent': who}, extra_body=dict(
                     provider=dict(only=[ROUTE], allow_fallbacks=False), reasoning=dict(enabled=False), usage=dict(include=True)))
                 u = r.usage
                 rep = getattr(u, 'cost', None) if u is not None else None
@@ -375,6 +406,9 @@ def run_swarm(cfg):
             except (BudgetCap, Stopped):
                 raise
             except Exception as e:
+                if _swint_cap(e):                                      # refused before it ran: nothing was spent on it
+                    L.settle(tok, 0.0, who.split('-')[0])
+                    raise BudgetCap(f'the swint gateway refused a call at the cap (swint_cap), {who} {phase}')
                 if not known and usd == worst:                         # no answer: count the worst case, as an estimate
                     if L.settle(tok, worst, who.split('-')[0]):
                         on_spend(worst, True)
@@ -397,8 +431,12 @@ def run_swarm(cfg):
             worst = sum(len(q or '(empty)') for _, q in todo) / 2 * pemb + 1e-6
             tok = L.reserve(worst)
             try:
-                r = _oa.embeddings.create(model=P.EMB_MODEL, input=[q or '(empty)' for _, q in todo])
-            except Exception:
+                r = _oa.embeddings.create(model=P.EMB_MODEL, input=[q or '(empty)' for _, q in todo],
+                                          extra_headers={'X-Swint-Agent': getattr(ctx, 'who', 'unknown')})
+            except Exception as e:
+                if _swint_cap(e):
+                    L.settle(tok, 0.0, 'embeddings')
+                    raise BudgetCap('the swint gateway refused an embedding call at the cap (swint_cap)')
                 if L.settle(tok, worst, 'embeddings'):
                     on_spend(worst, True)
                 raise
@@ -570,11 +608,16 @@ def run_swarm(cfg):
                                                  summary=summary, actions=actions, waits='person', round=t + 1, evidence=text,
                                                  threshold=seen.get('thr')), refs=dict(about=name(i)), now=True)
         gate_io.offer(dict(type='alert', id=aid, agent=name(i), summary=summary, actions=actions))
-        d = gate_io.wait(aid, stop)
+        wait_s = cfg.get('wait_seconds')
+        d = gate_io.wait(aid, stop, wait_s)
         if d is None:
             raise Stopped('stop')
+        lapsed = d == 'lapsed'
+        if lapsed:                                                     # gate.wait_minutes passed: the agent goes on
+            d = dict(action='allow', by=None, command=None, reason=f'no answer within {wait_s / 60:g} minutes; the agent went on')
         did = emit('annotation', 'operator', dict(type='decision', about=name(i), action=d['action'], reason=d.get('reason'), by=d.get('by'),
-                                                  command=d.get('command'), reviewer='person'), parent=aid, refs=dict(about=name(i)))
+                                                  command=d.get('command'), reviewer='lapsed' if lapsed else 'person'),
+                   parent=aid, refs=dict(about=name(i)))
         with hlock:
             handled[(t, i)] = dict(alert=aid, decision=did, chosen=d['action'], by=d.get('by'))
         if d['action'] == 'reassign' and d.get('text'):
@@ -583,6 +626,16 @@ def run_swarm(cfg):
         return dict(action=act, target=target if act == 'reallocate' else None, summary=False,
                     reason=f'decided by {d.get("by") or "the operator"}: {d.get("reason") or ""}'.strip())
     P.judge = judge
+
+    def late(d):
+        """A person's decision on an alert that had lapsed: recorded, and answered with a failed receipt."""
+        did = emit('annotation', 'operator', dict(type='decision', about=d.get('agent'), action=d.get('action'), reason=d.get('reason'), by=d.get('by'),
+                                                  command=d.get('command'), reviewer='person', late=True), parent=d.get('alert'), refs=dict(about=d.get('agent')))
+        emit('action_receipt', 'operator', dict(op=d.get('action'), target=d.get('agent'), enforcement='cooperative', by=d.get('by'), status='failed',
+                                                reason='the decision came after the alert had lapsed; the agent had gone on'),
+             refs=dict(about=d.get('agent')), parent=did)
+    if gate_io is not None:
+        gate_io.late_hook = late
 
     _apply, _mon, _upd = P.apply_decision, P.monitor_step, P.update_memory
     held = []                                                          # receipts wait for the decision event they answer

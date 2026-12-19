@@ -1,7 +1,7 @@
 {
  "template": "swint.template/1",
  "id": "research-swarm-t1",
- "version": "1",
+ "version": "2",
  "name": "Research swarm, template 1",
  "about": "Identical researchers work on one research problem from a fixed library, in rounds, with global memory. A model referee judges every draft and tells its author; leads and dead ends go to shared stores. Detectors flag agents on a known dead end, not moving, or duplicating another; a person decides. Prompts and the problem are kept in the runner's program.",
  "fields": {
@@ -47,7 +47,7 @@
   ],
   "topology": {"preset": "all"},
   "schedule": {"mode": "rounds", "rounds": 20, "order": "together", "seed": 101},
-  "gate": {"mode": "review", "reviewer": "person"},
+  "gate": {"mode": "review", "reviewer": "person", "wait_minutes": 2},
   "runner": {"kind": "none"},
   "plugins": [
    {"kind": "judge", "id": "referee", "plugin": "marc.referee", "version": "1",
