@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, '..', '..'))
 TEMPLATE = os.path.join(ROOT, 'templates', 'research_cc', 'runner.template.json')
 PY = sys.executable
-KNOWN = {'ready', 'refused', 'spend', 'alert', 'done'}
+KNOWN = {'ready', 'refused', 'spend', 'alert', 'delivered', 'undelivered', 'done'}
 
 
 class Ingest(http.server.ThreadingHTTPServer):
@@ -72,6 +72,7 @@ class Provider(http.server.ThreadingHTTPServer):
         import live_run
         self.stub, self.emb, self.hang_at, self.n, self.hanging, self.lock = live_run._stub_chat, live_run._stub_embedding, hang_at, 0, threading.Event(), threading.Lock()
         self.cost, self.token, self.bad_auth, self.calls = 0.0, 'gw_test_' + secrets.token_hex(12), 0, __import__('collections').Counter()
+        self.seen = []
         self.cap_after, self.after_cap, self.no_agent, self.fields, self.lock2 = None, 0, 0, __import__('collections').Counter(), threading.Lock()
         super().__init__(('127.0.0.1', 0), ProviderHandler)
 
@@ -84,6 +85,7 @@ class ProviderHandler(http.server.BaseHTTPRequestHandler):
             srv.bad_auth += 1; self.send_response(401); self.end_headers(); return
         with srv.lock2:
             srv.calls[self.path] += 1
+            srv.seen.append((time.time(), self.headers.get('X-Swint-Agent'), json.dumps(body)))
             if not self.headers.get('X-Swint-Agent'):
                 srv.no_agent += 1
             for f in body:
@@ -131,6 +133,125 @@ def spec_for(n, rounds, mode='dry-run'):
     s['types'][0]['n'] = n; s['schedule']['rounds'] = rounds
     s['runner'] = {'kind': 'dry-run'} if mode == 'dry-run' else {'kind': 'one-process', 'models': 'live'}
     return s
+
+
+def answers(lines):
+    """(command, agent) -> list of the delivered/undelivered lines for it, with the time each came."""
+    out = {}
+    for t_, d in lines:
+        if d['type'] in ('delivered', 'undelivered'):
+            out.setdefault((d['command'], d['agent']), []).append((t_, d))
+    return out
+
+
+def message_scenarios(base, answer, logdir, gw):
+    reports, T = [], 'Look first at what the referee said about your last draft, then read two papers on lower bounds.'
+
+    # 5a. dry run, 3 x 4: m1 to researcher-2, m2 to every researcher (the runner sends the type's agents), m3 as an agent
+    #     (inject, not taken), m4 to no such agent, m5 empty; m6 to the agent a stop decision just stopped
+    sent, said = {}, {}
+
+    def act(d, send, p):
+        if d['type'] == 'ready':
+            said['ready'] = d
+            for cmd, to, extra in (('m1', ['researcher-2'], {}), ('m2', ['researcher-1', 'researcher-2', 'researcher-3'], {}),
+                                   ('m3', ['researcher-2'], {'from': 'researcher-1'}), ('m4', ['researcher-9'], {}), ('m5', ['researcher-1'], {'text': ''})):
+                sent[cmd] = to
+                send({'type': 'message', 'command': cmd, 'from': None, 'to': to, 'text': f'{T} ({cmd})', 'by': 'test operator', **extra})
+        if d['type'] == 'alert' and 'm6' not in sent and len([1 for c in sent if c.startswith('stopdec')]) == 0:
+            sent['stopdec'] = d['agent']
+            send(dict(type='decision', command='cmd-stop-' + d['id'][-6:], alert=d['id'], action='stop', agent=d['agent'], text=None, by='test operator', reason='test stop'))
+            time.sleep(0.3)
+            sent['m6'] = [d['agent']]
+            send({'type': 'message', 'command': 'm6', 'from': None, 'to': [d['agent']], 'text': f'{T} (m6)', 'by': 'test operator'})
+            return
+        answer(d, send, p)
+    r, lines, ev = scenario('messages-dry', base('msg', rounds=4), act, logdir, keep_events=True)
+    got, probs = answers(lines), r['problems']
+    if (said.get('ready') or {}).get('takes') != ['message']:
+        probs.append(f'ready does not say it takes message: {said.get("ready")}')
+    for cmd, to in sent.items():
+        if not cmd.startswith('m'):
+            continue
+        for a in to:
+            if len(got.get((cmd, a), [])) != 1:
+                probs.append(f'{cmd} {a}: {len(got.get((cmd, a), []))} answers, not one')
+    r['answers'] = {f'{c} {a}': (v[0][1]['type'] + (': ' + v[0][1]['why'] if v[0][1].get('why') else '')) for (c, a), v in sorted(got.items())}
+    want = {('m1', 'researcher-2'): 'delivered', ('m3', 'researcher-2'): 'undelivered', ('m4', 'researcher-9'): 'undelivered',
+            ('m5', 'researcher-1'): 'undelivered', ('m6', sent.get('m6', ['?'])[0]): 'undelivered'}
+    want.update({('m2', a): 'delivered' for a in sent['m2']})
+    for k, v in want.items():
+        if got.get(k) and got[k][0][1]['type'] != v:
+            probs.append(f'{k[0]} {k[1]}: {got[k][0][1]["type"]}, expected {v}')
+    events = {(e['payload'].get('command'), e['agent_id']): e for e in ev if e['kind'] == 'message' and e['payload'].get('sender') == 'operator'}
+    for (c, a), v in got.items():
+        if v[0][1]['type'] == 'delivered':
+            e = events.get((c, a))
+            if not e or e['payload'].get('by') != 'test operator' or not e['payload'].get('text', '').startswith(T):
+                probs.append(f'{c} {a}: delivered without a message event (sender operator, by, command, text) at the recipient')
+    if len(events) != sum(v[0][1]['type'] == 'delivered' for v in got.values()):
+        probs.append('message events for messages that were not delivered')
+    reports.append(r)
+
+    # 5b. live through the fake gateway: the text reaches researcher-2's next model call before delivered is said
+    prov = Provider(hang_at=-1); threading.Thread(target=prov.serve_forever, daemon=True).start()
+    marks = {}
+
+    def act_live(d, send, p):
+        if d['type'] == 'ready':
+            marks['sent'] = time.time()
+            send({'type': 'message', 'command': 'ml', 'from': None, 'to': ['researcher-2'], 'text': f'{T} (ml)', 'by': 'test operator'})
+        answer(d, send, p)
+    r, lines = scenario('messages-live-gateway', base('msglive', mode='live', rounds=3, usd=0.5), act_live, logdir, env_extra=gw(prov))
+    got = answers(lines)
+    d = got.get(('ml', 'researcher-2'), [])
+    calls = [(t_, a) for t_, a, body in prov.seen if f'Message from the operator: {T} (ml)' in body]
+    r['message_calls'] = sorted({a for _, a in calls})
+    if len(d) != 1 or d[0][1]['type'] != 'delivered':
+        r['problems'].append(f'ml: not delivered once: {d}')
+    elif not calls or r['message_calls'] != ['researcher-2']:
+        r['problems'].append('the text did not reach a model call of researcher-2 (and only of it)')
+    elif min(t_ for t_, _ in calls) > marks['sent'] + d[0][0] + 1e9:
+        pass
+    reports.append(r)
+
+    # 5c. a stop while a message waits for the agent's next turn: undelivered, before done
+    st5 = {}
+
+    def act_stop(d, send, p):
+        if d['type'] == 'alert' and 'x' not in st5:
+            st5['x'] = 1
+            send({'type': 'message', 'command': 'ms', 'from': None, 'to': ['researcher-1'], 'text': f'{T} (ms)', 'by': 'test operator'})
+            time.sleep(0.3)
+            send(dict(type='stop', why='operator'))
+        if d['type'] in ('done', 'refused'):
+            p.stdin.close()
+    r, lines = scenario('messages-stop-first', base('msgstop', rounds=6), act_stop, logdir)
+    got = answers(lines).get(('ms', 'researcher-1'), [])
+    order = [d['type'] for _, d in lines]
+    if len(got) != 1 or got[0][1]['type'] != 'undelivered' or 'stopped' not in got[0][1].get('why', ''):
+        r['problems'].append(f'ms: not one undelivered (stopped): {got}')
+    elif 'done' not in order or order.index('done') < order.index('undelivered'):
+        r['problems'].append('undelivered after done')
+    reports.append(r)
+
+    # 5d. a template whose researchers do not take messages (version 2): ready without takes; a message is answered undelivered
+    st = base('nomsg', rounds=2); st['spec']['types'][0]['operator'] = ['stop', 'reassign']
+    said2 = {}
+
+    def act_v2(d, send, p):
+        if d['type'] == 'ready':
+            said2['ready'] = d
+            send({'type': 'message', 'command': 'mv', 'from': None, 'to': ['researcher-1'], 'text': 'hello', 'by': 'test operator'})
+        answer(d, send, p)
+    r, lines = scenario('messages-not-taken', st, act_v2, logdir)
+    got = answers(lines).get(('mv', 'researcher-1'), [])
+    if 'takes' in (said2.get('ready') or {}):
+        r['problems'].append('ready says takes for a template without message')
+    if len(got) != 1 or got[0][1]['type'] != 'undelivered':
+        r['problems'].append(f'mv: {got}')
+    reports.append(r)
+    return reports
 
 
 def gate_unit():
@@ -488,8 +609,12 @@ def main():
     #     carried out; one that comes after the round moved on goes to late_hook (a failed receipt)
     reports.append(gate_unit())
 
+    # 5. operator messages (template 3): one agent, a type, refused kinds, an agent stopped by a decision, a run that ends first
+    reports.extend(message_scenarios(base, answer, logdir, gw))
+
     # 4. refusals: 9 researchers; a live run without model keys (no call can happen); 21 rounds
-    for label, st, ex in (('refuse-n9', base('n9', n=9), None), ('refuse-live-no-gateway', base('live', mode='live', usd=0.1), None),
+    inj = base('inj'); inj['spec']['types'][0]['operator'] = ['stop', 'reassign', 'message', 'inject']
+    for label, st, ex in (('refuse-n9', base('n9', n=9), None), ('refuse-operator-inject', inj, None), ('refuse-live-no-gateway', base('live', mode='live', usd=0.1), None),
                           ('refuse-live-keys-but-no-gateway', base('live2k', mode='live', usd=0.1), dict(OPENROUTER_API_KEY='fake', OPENAI_API_KEY='fake')),
                           ('refuse-rounds21', base('r21', rounds=21), None)):
         r, lines = scenario(label, st, close_on_end, logdir, env_extra=ex)
@@ -500,6 +625,8 @@ def main():
 
     for r in reports:
         r.pop('ended_at', None)
+        if r['exit'] not in (0, None) and r['scenario'] != 'eof':      # eof: the runner is gone, any exit code will do
+            r['problems'].append(f'exit code {r["exit"]}: the run failed (see its stderr log)')
     print(json.dumps(reports, indent=1))
     print('ALL OK' if not any(r['problems'] for r in reports) else 'PROBLEMS FOUND')
 

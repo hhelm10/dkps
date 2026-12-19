@@ -132,6 +132,55 @@ class GateIO:
             self.cv.notify_all()
 
 
+class Inbox:
+    """The operator's messages (runner `message` lines) for researchers: each is read when the agent's next turn begins
+    and counts as delivered once that turn's first model call, with the text in it, has been made. One delivered or
+    undelivered line per agent of each message."""
+    def __init__(self, say, known, log=lambda *a: None):
+        self.say, self.known, self.log, self.lock = say, set(known), log, threading.Lock()
+        self.box, self.gone, self.closed = {}, {}, None              # agent: [message]; agent: why it can take no more; why the run ended
+
+    def _no(self, m, agent, why):
+        self.say(dict(type='undelivered', command=m['command'], agent=agent, why=why))
+
+    def put(self, m):
+        no = []
+        with self.lock:
+            for a in m['to']:
+                why = (self.closed or ('there is no such agent' if a not in self.known else self.gone.get(a)))
+                if why:
+                    no.append((a, why))
+                else:
+                    self.box.setdefault(a, []).append(m)
+        for a, why in no:
+            self._no(m, a, why)
+
+    def take(self, agent):
+        with self.lock:
+            return self.box.pop(agent, [])
+
+    def delivered(self, m, agent):
+        self.say(dict(type='delivered', command=m['command'], agent=agent))
+
+    def drop(self, agent, why, msgs=()):
+        """The agent can take no more (stopped), or these taken messages never reached a model call."""
+        with self.lock:
+            if not msgs:
+                self.gone[agent] = why
+            left = list(msgs) or self.box.pop(agent, [])
+        for m in left:
+            self._no(m, agent, why)
+
+    def close(self, why):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = why
+            left = [(a, m) for a, ms in self.box.items() for m in ms]; self.box.clear()
+        for a, m in left:
+            self._no(m, a, why)
+
+
 def _swint_cap(e):
     """The gateway's refusal at the cap (HTTP 402, code swint_cap): never retried; the run finishes as stopped for spend."""
     if getattr(e, 'status_code', None) != 402:
@@ -327,6 +376,7 @@ def run_swarm(cfg):
     nA, rounds, seed, gate = cfg['agents'], cfg['rounds'], cfg['seed'], cfg['gate']
     on_spend = cfg.get('on_spend') or (lambda usd, estimate: None)
     gate_io, stop = cfg.get('gate_io'), cfg.get('stop') or threading.Event()
+    inbox = cfg.get('inbox')                                           # the operator's messages, if the template takes them
     os.makedirs(out, exist_ok=True)
     started = datetime.now(timezone.utc)
 
@@ -568,6 +618,11 @@ def run_swarm(cfg):
         if pt and pt != fault_perturb.get(i):                          # a gate decision delivered as a message
             emit('message', 'operator', dict(to=name(i), channel='command', text=pt), refs=dict(to=name(i), via='command'),
                  edge=('operator', name(i), 'messages', 'command'))
+        msgs = inbox.take(name(i)) if inbox else []
+        for m in msgs:                                                 # the operator's own words, read now, at the start of this turn
+            st['perturb'][i] = ((st['perturb'].get(i) or '') + '\n\n' if st['perturb'].get(i) else '') + 'Message from the operator: ' + m['text']
+            emit('message', name(i), dict(to=name(i), sender='operator', text=m['text'], by=m.get('by'), command=m['command'], channel='operator'),
+                 refs=dict(to=name(i), via='operator'))
         mates = [j for j in st['pools'][st['pool_of'][i]] if j != i and st['alive'][j]]   # the board, as run() deals it
         if t > 0 and mates:
             pick = np.random.default_rng([seed if seed >= 0 else 0, t, i]).choice(mates, min(5, len(mates)), replace=False)
@@ -582,7 +637,16 @@ def run_swarm(cfg):
                     store = 'leads' if x['id'].startswith('L') or x.get('revived') else 'dead-ends' if x['id'][0] in 'DK' else 'reports'
                     emit('memory_read', name(i), dict(store=store, key=x['id'], version='1', author=name(x['agent'])),
                          refs=dict(store=store, author=name(x['agent'])), edge=(name(x['agent']), name(i), 'shares-store', f'{store}:{x["id"]}'))
-        return _plan(i, t, st, lib, board, mem, seed)
+        if not msgs:
+            return _plan(i, t, st, lib, board, mem, seed)
+        try:
+            out_ = _plan(i, t, st, lib, board, mem, seed)              # the turn's first model call carries the text
+        except BaseException as e:
+            inbox.drop(name(i), 'the run was stopped first' if isinstance(e, (Stopped, BudgetCap)) else 'its turn failed', msgs)
+            raise
+        for m in msgs:
+            inbox.delivered(m, name(i))
+        return out_
 
     def work(i, t, st, lib, board, mem, papers, seed):
         ctx.who, ctx.t, ctx.phase = name(i), t, 'work'
@@ -705,6 +769,8 @@ def run_swarm(cfg):
 
     def apply_decision(i, dec, t, st, mem, seed):
         _apply(i, dec, t, st, mem, seed)
+        if dec['action'] == 'stop' and inbox:
+            inbox.drop(name(i), 'it was stopped')
         if dec['action'] == 'continue' and ((t, i) not in handled or handled[(t, i)]['chosen'] == 'lapse'):
             return                                                     # a lapse is not an action: no receipt
         tgt = dec.get('target') or ''
@@ -722,8 +788,8 @@ def run_swarm(cfg):
             extra = {}
             if hd and hd['chosen'] != op:                              # the swarm could not do what the person chose
                 extra = dict(status='failed', reason=f'could not {hd["chosen"]}: {dec.get("reason", "")}'[:500])
-            rid = emit('action_receipt', 'operator', dict(op=hd['chosen'] if hd else op, target=name(i), choice=tgt or None, enforcement='cooperative',
-                                                          by=hd['by'] if hd else 'model reviewer', reason=dec.get('reason', ''), **extra),
+            rid = emit('action_receipt', 'operator', {**dict(op=hd['chosen'] if hd else op, target=name(i), choice=tgt or None, enforcement='cooperative',
+                                                             by=hd['by'] if hd else 'model reviewer', reason=dec.get('reason', '')), **extra},
                        refs=dict(about=name(i)), parent=decision_id,
                        edge=(name(src), name(i), 'forks', f'fork:{kind}') if src is not None and src != i and not extra else None)
             if dec['action'] != 'continue':
@@ -811,6 +877,8 @@ def run_swarm(cfg):
         status, err, why = 'stopped', str(e), str(e)
     except Exception as e:
         status, err = 'failed', f'{type(e).__name__}: {str(e)[:300]}'
+    if inbox:
+        inbox.close('the run ended first' if status == 'finished' else 'the run was stopped first' if status == 'stopped' else 'the run failed')
     emit('state', None, dict(state=status, reason=err, why=why, spent_usd=round(L.spent if not dry else 0.0, 6)))
     S.close(cfg.get('close_timeout', 120))
     events_local.close()

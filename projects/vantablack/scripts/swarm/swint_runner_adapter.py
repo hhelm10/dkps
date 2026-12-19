@@ -3,7 +3,9 @@
 stdin   start (first, once), decision, stop (why: operator, spend, time, lost or runner; all handled alike); unknown types
         are ignored; stdin closing stops everything at once. swint may be null (--try): then no events are sent; it may
         carry ca, a private server's certificate, which the event stream then trusts.
-stdout  only protocol lines: ready | refused, spend, alert, done. Everything else (this program's and the swarm
+        message (the template's researchers list "message" in operator): the text is read at each recipient's next turn,
+        marked "Message from the operator:"; one delivered or undelivered line per agent. "from" (inject) is not taken.
+stdout  only protocol lines: ready (with takes) | refused, spend, alert, delivered, undelivered, done. Everything else (this program's and the swarm
         code's prints, at the file-descriptor level) goes to stderr, which the runner keeps on the machine.
 Keys    the run key from start goes only to the event stream's Authorization header; it is never printed, logged,
         written to a file or given to an agent. Models (live only): only through swint's per-run gateway
@@ -44,6 +46,8 @@ PLUGINS = {'referee': ('judge', 'marc.referee'), 'positions': ('featurizer', 'ma
            'probe-answers': ('featurizer', 'marc.probe-answers'), 'dead-end': ('detector', 'marc.dead-end'),
            'sink': ('detector', 'marc.sink'), 'redundant': ('detector', 'marc.redundant')}
 OFFERED = {'stop', 'reassign'}                                       # what a detector may recommend here, besides allow
+OPERATOR = {'stop', 'reassign', 'message'}                           # what the researcher's operator list may hold (no inject)
+MAX_TEXT = 8000
 _wlock = threading.Lock()
 
 
@@ -77,6 +81,9 @@ def check(start):
     m = ty.get('model') or {}
     if (m.get('provider'), m.get('id'), m.get('route')) != ('openrouter', LR.MODEL, LR.ROUTE):
         return f'types.researcher.model: only openrouter {LR.MODEL} on route {LR.ROUTE}'
+    op = ty.get('operator') or []
+    if set(op) - OPERATOR:
+        return 'types.researcher.operator: only stop, reassign and message (inject is not taken)'
     if spec.get('agents'):
         return 'agents: researchers start identical; no per-agent changes'
     sc = spec.get('schedule') or {}
@@ -160,11 +167,28 @@ def main():
     deadline = time.time() + float(limits['minutes']) * 60 - 30 if limits.get('minutes') else None
     stop, eof, why_stop = threading.Event(), threading.Event(), {}
     gio = LR.GateIO(say, log)
+    n = int(spec['types'][0]['n'])
+    takes = ['message'] if 'message' in (spec['types'][0].get('operator') or []) else []
+    inbox = LR.Inbox(say, [f'researcher-{k}' for k in range(1, n + 1)], log) if takes else None
     holder = {}                                                        # run_swarm puts its ledger here
 
     def on_spend(usd, estimate):
         if not dry:
             say(dict(type='spend', usd=round(float(usd), 8), **({'estimate': True} if estimate else {})))
+
+    def message(d):
+        cmd, to, text = d.get('command'), d.get('to'), d.get('text')
+        if not isinstance(cmd, str) or not cmd or not isinstance(to, list) or not all(isinstance(a, str) for a in to):
+            log('message ignored: no command or no list of agents'); return
+        why = ('this template does not take messages' if not inbox else
+               'messages as another agent (inject) are not taken here' if d.get('from') is not None else
+               'the text is empty or too long' if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT else None)
+        if why:
+            for a in to:
+                say(dict(type='undelivered', command=cmd, agent=a, why=why))
+            return
+        log(f'message {cmd}: for {len(to)} agent(s), {len(text)} characters')
+        inbox.put(dict(command=cmd, to=list(dict.fromkeys(to)), text=text, by=d.get('by')))
 
     def read_stdin():
         for line in sys.stdin:
@@ -174,6 +198,8 @@ def main():
                 log('stdin: a line that is not JSON, ignored'); continue
             if d.get('type') == 'decision':
                 gio.decide(d)
+            elif d.get('type') == 'message':
+                message(d)
             elif d.get('type') == 'stop':
                 why_stop['why'] = d.get('why'); stop.set(); gio.wake()
         eof.set(); stop.set(); gio.wake()
@@ -187,7 +213,7 @@ def main():
                ca=(start.get('swint') or {}).get('ca'), exact_edges=True,
                out=os.path.join(LR.ROOT, 'data', 'derived', 'swarm', 'runner', run_id), prices=os.path.join(LR.ROOT, 'templates', 'catalog_prices.json'),
                wait_seconds=float(spec['gate']['wait_minutes']) * 60 if spec['gate'].get('wait_minutes') else None,
-               faults=False, est_stop=False, on_spend=on_spend, gate_io=gio, stop=stop, deadline=deadline, close_timeout=4, holder=holder)
+               inbox=inbox, faults=False, est_stop=False, on_spend=on_spend, gate_io=gio, stop=stop, deadline=deadline, close_timeout=4, holder=holder)
     result = {}
 
     def swarm():
@@ -197,7 +223,7 @@ def main():
             result['error'] = f'{type(e).__name__}: {str(e)[:300]}'
             log(f'swarm failed: {result["error"]}')
 
-    say(dict(type='ready'))
+    say(dict(type='ready', **({'takes': takes} if takes else {})))
     threading.Thread(target=read_stdin, daemon=True).start()
     w = threading.Thread(target=swarm, daemon=True); w.start()
     while w.is_alive() and not stop.is_set():
@@ -215,6 +241,8 @@ def main():
             say(dict(type='spend', usd=round(float(usd), 8), estimate=True))
         if left:
             log(f'{len(left)} call(s) abandoned under way; reported at their upper estimate, ${sum(left):.6f}')
+    if inbox:                                                          # one answer per agent of every message, before done
+        inbox.close('the run was stopped first' if stop.is_set() else 'the run ended first')
     s = result.get('summary') or {}
     log(json.dumps({k: s.get(k) for k in ('run_id', 'status', 'reason', 'rounds_done', 'agent_rounds', 'spent_usd', 'stream')}))
     say(dict(type='done'))

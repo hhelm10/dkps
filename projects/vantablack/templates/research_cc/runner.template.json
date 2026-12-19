@@ -1,9 +1,9 @@
 {
  "template": "swint.template/1",
  "id": "research-swarm-t1",
- "version": "2",
+ "version": "3",
  "name": "Research swarm, template 1",
- "about": "Identical researchers work on one research problem from a fixed library, in rounds, with global memory. A model referee judges every draft and tells its author; leads and dead ends go to shared stores. Detectors flag agents on a known dead end, not moving, or duplicating another; a person decides. Prompts and the problem are kept in the runner's program.",
+ "about": "Identical researchers work on one research problem from a fixed library, in rounds, with global memory. A model referee judges every draft and tells its author; leads and dead ends go to shared stores. Detectors flag agents on a known dead end, not moving, or duplicating another; a person decides. The operator may write to one researcher or to all of them; the text is read at the next turn. Prompts and the problem are kept in the runner's program.",
  "fields": {
   "type": "object",
   "properties": {},
@@ -28,7 +28,7 @@
     "tools": ["library.search", "library.read"],
     "grants": {"library": "read"},
     "stores": {"board": "rw", "leads": "r", "dead-ends": "r"},
-    "operator": ["stop", "reassign"]
+    "operator": ["stop", "reassign", "message"]
    }
   ],
   "sources": [
